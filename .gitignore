@@ -1,0 +1,23 @@
+# Build output
+/build/
+/build-*/
+/artifacts/
+/Testing/
+/samples/TianJian.mp4
+
+# Generated files
+/.cache/
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+*.log
+
+# Local editor files
+/.vscode/
+/.idea/
+*.suo
+*.user
+
+# Operating system
+.DS_Store
+Thumbs.db

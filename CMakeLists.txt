@@ -1,0 +1,289 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(
+    MiniAV
+    VERSION 0.1.0
+    LANGUAGES CXX
+)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+
+pkg_check_modules(
+    FFMPEG
+    REQUIRED
+    IMPORTED_TARGET
+    libavformat
+    libavcodec
+    libavutil
+    libswscale
+    libswresample
+)
+
+pkg_check_modules(
+    SDL2
+    REQUIRED
+    IMPORTED_TARGET
+    sdl2
+)
+
+function(miniav_enable_warnings target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4)
+    else()
+        target_compile_options(
+            ${target_name}
+            PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+        )
+    endif()
+endfunction()
+
+set(
+    MINIAV_CORE_SOURCES
+    src/Audio/DummyAudioOutput.cpp
+    src/Audio/SdlAudioOutput.cpp
+    src/Common/Logger.cpp
+    src/Clock/PlaybackClock.cpp
+    src/Decoder/AudioDecoder.cpp
+    src/Decoder/AudioResampler.cpp
+    src/Decoder/VideoDecoder.cpp
+    src/Ffmpeg/FfmpegError.cpp
+    src/Media/MediaReader.cpp
+    src/Media/MediaUtils.cpp
+    src/Pipeline/MediaPipeline.cpp
+    src/Pipeline/PacketDispatcher.cpp
+    src/Queue/AudioQueue.cpp
+    src/Queue/FrameQueue.cpp
+    src/Queue/PacketQueue.cpp
+    src/Sync/VideoSync.cpp
+    src/Video/SdlVideoOutput.cpp
+)
+
+# Production code is compiled once and shared by the CLI and all tests. Keeping
+# it in one target also prevents tests from silently using a different source
+# list than the executable.
+add_library(miniav_core STATIC ${MINIAV_CORE_SOURCES})
+
+target_include_directories(
+    miniav_core
+    PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    PRIVATE
+    ${SDL2_INCLUDE_DIRS}
+)
+
+target_link_libraries(
+    miniav_core
+    PUBLIC
+    PkgConfig::FFMPEG
+    Threads::Threads
+)
+
+if(WIN32)
+    target_link_directories(miniav_core PUBLIC ${SDL2_LIBRARY_DIRS})
+    target_link_libraries(miniav_core PUBLIC SDL2)
+else()
+    target_link_libraries(miniav_core PUBLIC PkgConfig::SDL2)
+endif()
+
+miniav_enable_warnings(miniav_core)
+
+add_executable(miniav_probe src/App/Main.cpp)
+target_link_libraries(miniav_probe PRIVATE miniav_core)
+target_compile_definitions(
+    miniav_probe
+    PRIVATE
+    MINIAV_VERSION="${PROJECT_VERSION}"
+)
+miniav_enable_warnings(miniav_probe)
+
+include(CTest)
+
+if(BUILD_TESTING)
+    get_filename_component(
+        MINIAV_RUNTIME_BIN_DIR
+        "${PKG_CONFIG_EXECUTABLE}"
+        DIRECTORY
+    )
+
+    function(miniav_configure_test_runtime test_name)
+        if(WIN32)
+            set_tests_properties(
+                ${test_name}
+                PROPERTIES
+                ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:${MINIAV_RUNTIME_BIN_DIR}"
+            )
+        endif()
+    endfunction()
+
+    function(miniav_register_test test_name target_name label timeout_seconds)
+        add_test(NAME ${test_name} COMMAND ${target_name})
+        set_tests_properties(
+            ${test_name}
+            PROPERTIES
+            LABELS "${label}"
+            TIMEOUT ${timeout_seconds}
+        )
+        miniav_configure_test_runtime(${test_name})
+    endfunction()
+
+    add_executable(
+        packet_backpressure_test
+        src/Tests/PacketBackpressureTest.cpp
+    )
+    target_link_libraries(packet_backpressure_test PRIVATE miniav_core)
+    miniav_enable_warnings(packet_backpressure_test)
+    miniav_register_test(packet_backpressure packet_backpressure_test unit 10)
+
+    add_executable(queue_contract_test src/Tests/QueueContractTest.cpp)
+    target_link_libraries(queue_contract_test PRIVATE miniav_core)
+    miniav_enable_warnings(queue_contract_test)
+    miniav_register_test(queue_contract queue_contract_test unit 10)
+
+    add_executable(player_state_test src/Tests/PlayerStateTest.cpp)
+    target_link_libraries(player_state_test PRIVATE miniav_core)
+    miniav_enable_warnings(player_state_test)
+    miniav_register_test(player_state player_state_test integration 30)
+    set_tests_properties(
+        player_state
+        PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    add_executable(playback_clock_test src/Tests/PlaybackClockTest.cpp)
+    target_link_libraries(playback_clock_test PRIVATE miniav_core)
+    miniav_enable_warnings(playback_clock_test)
+    miniav_register_test(playback_clock playback_clock_test unit 10)
+
+    add_executable(video_sync_test src/Tests/VideoSyncTest.cpp)
+    target_link_libraries(video_sync_test PRIVATE miniav_core)
+    miniav_enable_warnings(video_sync_test)
+    miniav_register_test(video_sync video_sync_test unit 10)
+
+    add_executable(logger_test src/Tests/LoggerTest.cpp)
+    target_link_libraries(logger_test PRIVATE miniav_core)
+    miniav_enable_warnings(logger_test)
+    miniav_register_test(logger logger_test unit 10)
+
+    find_program(
+        MINIAV_FFMPEG_EXECUTABLE
+        NAMES ffmpeg
+        HINTS "${MINIAV_RUNTIME_BIN_DIR}"
+        REQUIRED
+    )
+
+    set(MINIAV_GENERATED_MEDIA_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-media")
+
+    add_test(
+        NAME generate_test_media
+        COMMAND
+        ${CMAKE_COMMAND}
+        "-DFFMPEG_EXECUTABLE=${MINIAV_FFMPEG_EXECUTABLE}"
+        "-DOUTPUT_DIR=${MINIAV_GENERATED_MEDIA_DIR}"
+        "-DSOURCE_MEDIA=${CMAKE_CURRENT_SOURCE_DIR}/samples/Test96.mp4"
+        -P
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateTestMedia.cmake"
+    )
+    set_tests_properties(
+        generate_test_media
+        PROPERTIES
+        FIXTURES_SETUP generated_media
+        LABELS "fixture"
+        TIMEOUT 30
+    )
+
+    add_executable(
+        single_stream_test
+        src/Tests/SingleStreamTest.cpp
+    )
+    target_link_libraries(single_stream_test PRIVATE miniav_core)
+    miniav_enable_warnings(single_stream_test)
+    add_test(
+        NAME single_stream_playback
+        COMMAND
+        single_stream_test
+        "${MINIAV_GENERATED_MEDIA_DIR}/audio-only.m4a"
+        "${MINIAV_GENERATED_MEDIA_DIR}/video-only.mp4"
+    )
+    set_tests_properties(
+        single_stream_playback
+        PROPERTIES
+        FIXTURES_REQUIRED generated_media
+        LABELS "integration"
+        TIMEOUT 30
+    )
+    miniav_configure_test_runtime(single_stream_playback)
+
+    add_executable(
+        corrupt_media_test
+        src/Tests/CorruptMediaTest.cpp
+    )
+    target_link_libraries(corrupt_media_test PRIVATE miniav_core)
+    miniav_enable_warnings(corrupt_media_test)
+    add_test(
+        NAME corrupt_media_error
+        COMMAND
+        corrupt_media_test
+        "${MINIAV_GENERATED_MEDIA_DIR}/corrupt-payload.mp4"
+    )
+    set_tests_properties(
+        corrupt_media_error
+        PROPERTIES
+        FIXTURES_REQUIRED generated_media
+        LABELS "integration"
+        TIMEOUT 30
+    )
+    miniav_configure_test_runtime(corrupt_media_error)
+
+    add_executable(
+        integration_regression_test
+        src/Tests/IntegrationRegressionTest.cpp
+    )
+    target_link_libraries(integration_regression_test PRIVATE miniav_core)
+    miniav_enable_warnings(integration_regression_test)
+    miniav_register_test(
+        integration_regression
+        integration_regression_test
+        integration
+        60
+    )
+    set_tests_properties(
+        integration_regression
+        PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    add_executable(
+        miniav_stability
+        src/Tests/StabilityRunner.cpp
+    )
+    target_link_libraries(miniav_stability PRIVATE miniav_core)
+    miniav_enable_warnings(miniav_stability)
+
+    add_test(
+        NAME cli_behavior
+        COMMAND
+        ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:miniav_probe>"
+        "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-test"
+        "-DEXPECTED_VERSION=${PROJECT_VERSION}"
+        -P
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CliBehaviorTest.cmake"
+    )
+    set_tests_properties(
+        cli_behavior
+        PROPERTIES
+        LABELS "cli"
+        TIMEOUT 30
+    )
+    miniav_configure_test_runtime(cli_behavior)
+endif()
