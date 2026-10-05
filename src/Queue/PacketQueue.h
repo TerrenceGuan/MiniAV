@@ -51,6 +51,7 @@ class PacketQueue : public PacketSink
 
     std::size_t buffered_bytes();
 
+    //指标
     QueueMetrics metrics() const;
 
     bool reached_item_soft_limit();

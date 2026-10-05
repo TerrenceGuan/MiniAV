@@ -59,6 +59,9 @@ set(
     src/Media/MediaReader.cpp
     src/Media/MediaUtils.cpp
     src/Pipeline/MediaPipeline.cpp
+    src/Pipeline/MediaPipelineControl.cpp
+    src/Pipeline/MediaPipelineDiagnostics.cpp
+    src/Pipeline/MediaPipelineWorkers.cpp
     src/Pipeline/PacketDispatcher.cpp
     src/Queue/AudioQueue.cpp
     src/Queue/FrameQueue.cpp
@@ -104,6 +107,8 @@ target_compile_definitions(
     MINIAV_VERSION="${PROJECT_VERSION}"
 )
 miniav_enable_warnings(miniav_probe)
+
+
 
 include(CTest)
 

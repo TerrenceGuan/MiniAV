@@ -3,7 +3,11 @@
 /build-*/
 /artifacts/
 /Testing/
-/samples/TianJian.mp4
+
+# Local media used for manual playback can be large and must not be added by
+# accident. Keep only the small, deterministic fixture used by the test suite.
+/samples/*
+!/samples/Test96.mp4
 
 # Generated files
 /.cache/

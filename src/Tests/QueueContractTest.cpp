@@ -16,8 +16,7 @@ namespace
 
 using namespace std::chrono_literals;
 
-constexpr std::size_t kUnboundedBytes =
-    std::numeric_limits<std::size_t>::max();
+constexpr std::size_t kUnboundedBytes = std::numeric_limits<std::size_t>::max();
 constexpr double kUnboundedDurationSeconds = 1.0e30;
 
 AudioQueue make_audio_queue(std::size_t max_items)

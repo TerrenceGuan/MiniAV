@@ -202,8 +202,7 @@ bool PacketDispatcher::wait_for_capacity(int stream_index)
     return true;
 }
 
-bool PacketDispatcher::can_rescue_sparse_stream(
-    int stream_index)
+bool PacketDispatcher::can_rescue_sparse_stream(int stream_index)
 {
     PacketQueue* target_queue = nullptr;
 

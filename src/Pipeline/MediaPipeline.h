@@ -99,66 +99,44 @@ public:
     bool start();
 
     bool wait();
-
     bool stop();
 
-    bool pause();
-
+    bool pause();   
     bool resume();
-
     bool seek(double seconds);
 
     double audio_clock_seconds() const;
-
-    void set_final_exit_reason(PipelineExitReason reason);
-
     PlayerState state() const;
 
     PipelineExitReason exit_reason() const;
-
     std::string error_message() const;
+    void set_final_exit_reason(PipelineExitReason reason);
 
     PipelineMetricsSnapshot metrics_snapshot() const;
+    void log_cache_metrics(const char* reason);
 private:
-    bool has_joinable_threads() const;
-
-    bool transition_state(PlayerState expected, PlayerState next);
-
-    bool wait_if_paused();
-
-    bool transition_to_stopping();
-
-    static bool is_valid_transition(PlayerState from, PlayerState to);
-
+    void clear_pipeline_for_seek();
     bool handle_pending_seek();
 
-    void request_cancel();
-
+    bool has_joinable_threads() const;
+    void request_cancel();  
     void join_threads();
 
-    void clear_pipeline_for_seek();
-
-    void log_cache_metrics(const char* reason);
-
-    void record_worker_exit(WorkerKind worker, WorkerExitReason reason);
-
     void report_error(const std::string& source, const std::string& message);
-
+    void record_worker_exit(WorkerKind worker, WorkerExitReason reason);
     void reset_exit_state();
-
     PipelineExitReason aggregate_exit_reason() const;
 
+    bool transition_state(PlayerState expected, PlayerState next);
+    static bool is_valid_transition(PlayerState from, PlayerState to);
+    bool wait_if_paused();
+    bool transition_to_stopping();
+
     WorkerExitReason demux_worker();
-
     WorkerExitReason video_decode_worker();
-
     WorkerExitReason audio_decode_worker();
-
     WorkerExitReason audio_render_worker();
-
     WorkerExitReason video_render_worker();
-
-
 
 private:
     MediaReader reader_;

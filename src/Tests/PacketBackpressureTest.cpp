@@ -1170,42 +1170,30 @@ bool test_interrupt_releases_backpressure()
     if(!dispatch(dispatcher, 0, 500) ||
        !dispatch(dispatcher, 1, 250))
     {
-        std::cerr
-            << "interrupt: failed to prepare queues\n";
+        std::cerr << "interrupt: failed to prepare queues\n";
         return false;
     }
 
-    const std::size_t video_bytes_before =
-        video_queue.buffered_bytes();
+    const std::size_t video_bytes_before = video_queue.buffered_bytes();
 
-    auto blocked_dispatch =
-        std::async(
-            std::launch::async,
-            [&dispatcher]()
+    auto blocked_dispatch = std::async(std::launch::async,[&dispatcher]()
             {
-                return dispatch(
-                    dispatcher,
-                    0,
-                    50);
+                return dispatch(dispatcher,0,50);
             });
 
-    if(blocked_dispatch.wait_for(50ms) !=
-       std::future_status::timeout)
+    if(blocked_dispatch.wait_for(50ms) != std::future_status::timeout)
     {
-        std::cerr
-            << "interrupt: backpressure wait not entered\n";
+        std::cerr << "interrupt: backpressure wait not entered\n";
         return false;
     }
 
     dispatcher.request_interrupt();
 
-    if(blocked_dispatch.wait_for(1s) !=
-       std::future_status::ready)
+    if(blocked_dispatch.wait_for(1s) != std::future_status::ready)
     {
         dispatcher.request_stop();
 
-        std::cerr
-            << "interrupt: interrupt did not release backpressure\n";
+        std::cerr << "interrupt: interrupt did not release backpressure\n";
         return false;
     }
 
@@ -1213,11 +1201,9 @@ bool test_interrupt_releases_backpressure()
     // on_packet()，不能表示 packet 最终是否进入队列。
     blocked_dispatch.get();
 
-    if(video_queue.buffered_bytes() !=
-       video_bytes_before)
+    if(video_queue.buffered_bytes() != video_bytes_before)
     {
-        std::cerr
-            << "interrupt: interrupted packet was unexpectedly queued\n";
+        std::cerr << "interrupt: interrupted packet was unexpectedly queued\n";
         return false;
     }
 

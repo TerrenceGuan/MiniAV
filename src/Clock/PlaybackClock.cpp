@@ -100,8 +100,7 @@ double PlaybackClock::seconds_locked(SteadyClock::time_point now) const
         return anchor_media_seconds_;
     }
 
-    const std::chrono::duration<double> elapsed =
-        now - anchor_steady_time_;
+    const std::chrono::duration<double> elapsed = now - anchor_steady_time_;
 
     return anchor_media_seconds_ + elapsed.count();
 }
