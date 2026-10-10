@@ -1,12 +1,15 @@
 #include "Media/MediaReader.h"
 #include "Ffmpeg/FfmpegError.h"
 #include "Media/MediaUtils.h"
+#include "Common/Logger.h"
+
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <unistd.h>
 #include <limits.h>
 #include <cstdint>
-#include "Common/Logger.h"
+#include <cmath>
+
 
 MediaReader::MediaReader()
 {
@@ -17,6 +20,8 @@ MediaReader::~MediaReader() = default;
 
 bool MediaReader::open(const std::string& path)
 {
+    duration_seconds_.reset();  
+
     AVFormatContext* ctx = nullptr;
 
     LOG_INFO("MediaReader opening: "+ path);
@@ -39,6 +44,13 @@ bool MediaReader::open(const std::string& path)
     {
         LOG_ERROR("avformat_find_stream_info failed" + ffmpeg_error(result));
         return false;
+    }
+
+    const int64_t duration_ts = format_context_->duration;
+
+    if(duration_ts != AV_NOPTS_VALUE && duration_ts >= 0)
+    {
+        duration_seconds_ = static_cast<double>(duration_ts) / static_cast<double>(AV_TIME_BASE);
     }
 
     for(unsigned int i = 0; i < format_context_->nb_streams; i++)
@@ -309,4 +321,40 @@ bool MediaReader::seek_seconds(double seconds)
     LOG_INFO("MediaReader seek succeeded: target=" + std::to_string(seconds) + "s");
 
     return true;
+}
+
+std::optional<double> MediaReader::duration_seconds() const
+{
+    return duration_seconds_;
+}
+
+
+std::optional<double> MediaReader::video_start_seconds() const
+{
+    if(!format_context_ || video_stream_index_ < 0)
+    {
+        return std::nullopt;
+    }
+
+    const AVStream* stream =
+        format_context_->streams[video_stream_index_];
+
+    if(stream->start_time == AV_NOPTS_VALUE ||
+       stream->time_base.num <= 0 ||
+       stream->time_base.den <= 0)
+    {
+        return std::nullopt;
+    }
+
+    const double seconds =
+        timestamp_to_seconds(
+            stream->start_time,
+            stream->time_base);
+
+    if(!std::isfinite(seconds))
+    {
+        return std::nullopt;
+    }
+
+    return seconds;
 }

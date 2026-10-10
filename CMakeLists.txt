@@ -1,10 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(
-    MiniAV
-    VERSION 0.1.0
-    LANGUAGES CXX
-)
+project(MiniAV VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,23 +10,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 
-pkg_check_modules(
-    FFMPEG
-    REQUIRED
-    IMPORTED_TARGET
-    libavformat
-    libavcodec
-    libavutil
-    libswscale
-    libswresample
-)
-
-pkg_check_modules(
-    SDL2
-    REQUIRED
-    IMPORTED_TARGET
-    sdl2
-)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 
 function(miniav_enable_warnings target_name)
     if(MSVC)
@@ -45,6 +26,46 @@ function(miniav_enable_warnings target_name)
         )
     endif()
 endfunction()
+
+include(FetchContent)
+
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.92.9b
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(imgui)
+
+add_library(
+    miniav_imgui STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl2.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer2.cpp
+)
+
+target_include_directories(
+    miniav_imgui
+    PUBLIC
+    ${imgui_SOURCE_DIR}
+    ${imgui_SOURCE_DIR}/backends
+    PRIVATE
+    ${SDL2_INCLUDE_DIRS}
+)
+
+if(WIN32)
+    target_link_directories(miniav_imgui PUBLIC ${SDL2_LIBRARY_DIRS})
+    target_link_libraries(miniav_imgui PUBLIC SDL2)
+else()
+    target_link_libraries(miniav_imgui PUBLIC PkgConfig::SDL2)
+endif()
+
+miniav_enable_warnings(miniav_imgui)
 
 set(
     MINIAV_CORE_SOURCES
@@ -63,6 +84,8 @@ set(
     src/Pipeline/MediaPipelineDiagnostics.cpp
     src/Pipeline/MediaPipelineWorkers.cpp
     src/Pipeline/PacketDispatcher.cpp
+    src/Player/PlayerController.cpp
+    src/Player/AsyncPlayerController.cpp
     src/Queue/AudioQueue.cpp
     src/Queue/FrameQueue.cpp
     src/Queue/PacketQueue.cpp
@@ -108,6 +131,26 @@ target_compile_definitions(
 )
 miniav_enable_warnings(miniav_probe)
 
+
+add_executable(
+    miniav_gui_prototype
+    src/App/GuiPrototype.cpp
+)
+
+target_link_libraries(
+    miniav_gui_prototype
+    PRIVATE
+    miniav_imgui
+    miniav_core
+)
+
+target_compile_definitions(
+    miniav_gui_prototype
+    PRIVATE
+    SDL_MAIN_HANDLED
+)
+
+miniav_enable_warnings(miniav_gui_prototype)
 
 
 include(CTest)
@@ -163,6 +206,58 @@ if(BUILD_TESTING)
         PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
+
+    add_executable(
+        player_controller_test
+        src/Tests/PlayerControllerTest.cpp
+    )
+
+    target_link_libraries(
+        player_controller_test
+        PRIVATE miniav_core
+    )
+
+    miniav_enable_warnings(player_controller_test)
+
+    miniav_register_test(
+        player_controller
+        player_controller_test
+        integration
+        30
+    )
+
+    set_tests_properties(
+        player_controller
+        PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    add_executable(
+        async_player_controller_test    
+        src/Tests/AsyncPlayerControllerTest.cpp
+    )
+
+    target_link_libraries(
+        async_player_controller_test
+        PRIVATE miniav_core
+    )
+
+    miniav_enable_warnings(async_player_controller_test)
+
+    miniav_register_test(
+        async_player_controller
+        async_player_controller_test
+        integration
+        30
+    )
+
+    set_tests_properties(
+        async_player_controller
+        PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+
 
     add_executable(playback_clock_test src/Tests/PlaybackClockTest.cpp)
     target_link_libraries(playback_clock_test PRIVATE miniav_core)
@@ -290,5 +385,45 @@ if(BUILD_TESTING)
         LABELS "cli"
         TIMEOUT 30
     )
+
     miniav_configure_test_runtime(cli_behavior)
+
+    add_executable(
+        video_frame_mailbox_test
+        src/Tests/VideoFrameMailboxTest.cpp
+    )
+
+    target_link_libraries(
+        video_frame_mailbox_test
+        PRIVATE
+        miniav_core
+    )
+
+    miniav_enable_warnings(video_frame_mailbox_test)
+
+    miniav_register_test(
+        video_frame_mailbox
+        video_frame_mailbox_test
+        unit
+        10
+    )
+
+    add_executable(
+        gui_video_output_test
+        src/Tests/GuiVideoOutputTest.cpp
+    )
+
+    target_link_libraries(
+        gui_video_output_test
+        PRIVATE miniav_core
+    )
+
+    miniav_enable_warnings(gui_video_output_test)
+
+    miniav_register_test(
+        gui_video_output
+        gui_video_output_test
+        unit
+        10
+)
 endif()

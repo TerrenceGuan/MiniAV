@@ -782,10 +782,16 @@ WorkerExitReason MediaPipeline::video_render_worker()
         {
             current_generation = frame_generation;
             generation_initialized = true;
+
+            video_output_->set_generation(current_generation);
         }
         else if(frame_generation != current_generation)
         {
             current_generation = frame_generation;
+
+            video_output_->set_generation(current_generation);
+
+            video_clock_.invalidate();
 
             video_clock_initialized = false;
             first_video_pts_seconds = 0.0;
@@ -821,6 +827,23 @@ WorkerExitReason MediaPipeline::video_render_worker()
                 first_video_pts_seconds = pts_seconds;
 
                 video_clock_initialized = true;
+
+                //----------test
+
+                const bool audio_valid = audio_clock_.valid();
+
+                LOG_INFO(
+                    "Video generation first frame: generation=" +
+                    std::to_string(frame_generation) +
+                    ", pts=" + std::to_string(pts_seconds) +
+                    ", audioClockValid=" + std::to_string(audio_valid) +
+                    ", audioClock=" +
+                    std::to_string(
+                        audio_valid ? audio_clock_.seconds() : 0.0
+                    )
+                );
+
+                //---------test1
 
                 LOG_INFO(
                     "Video clock initialized: firstPts=" +
@@ -858,8 +881,22 @@ WorkerExitReason MediaPipeline::video_render_worker()
             {
                 while(running_)
                 {
+                    // Seek 已切换 generation，
+                    // 当前帧属于旧时间线，不允许继续等待。
+                    if(frame_generation != seek_generation_.load())
+                    {
+                        drop_frame = true;
+                        break;
+                    }
+
                     if(!wait_if_paused())
                     {
+                        break;
+                    }
+
+                    if(frame_generation != seek_generation_.load())
+                    {
+                        drop_frame = true;
                         break;
                     }
 
@@ -888,14 +925,6 @@ WorkerExitReason MediaPipeline::video_render_worker()
 
                     if(limited_action == VideoSyncAction::Render)
                     {
-                        if(decision.action == VideoSyncAction::Drop)
-                        {
-                            LOG_WARN(
-                                "Video drop limit reached; rendering late frame: diff=" +
-                                std::to_string(decision.diff_seconds) +
-                                "s");
-                        }
-
                         break;
                     }
 
@@ -908,14 +937,6 @@ WorkerExitReason MediaPipeline::video_render_worker()
                         {
                             peak_consecutive_drops = consecutive_drops;
                         }
-
-                        LOG_WARN(
-                            "Video frame dropped: diff=" +
-                            std::to_string(decision.diff_seconds) +
-                            "s, consecutive=" +
-                            std::to_string(consecutive_drops) +
-                            ", total=" +
-                            std::to_string(dropped_frames));
 
                         drop_frame = true;
 
@@ -961,6 +982,85 @@ WorkerExitReason MediaPipeline::video_render_worker()
                     break;
                 }
             }
+
+            else if(!has_audio_)
+            {
+                // 纯视频：使用独立 Video Clock 按 PTS 调度。
+                // video_clock_seconds 由当前 generation 第一帧
+                // 的 PTS 归一化得到。
+
+                if(skip_sync)
+                {
+                    // 遇到明显不连续的 PTS，重建计时锚点，
+                    // 避免持续等待异常时间戳。
+                    if(frame_generation == seek_generation_.load())
+                    {
+                        std::lock_guard<std::mutex> state_lock(state_mutex_);
+
+                        if(state_ == PlayerState::Playing)
+                        {
+                            video_clock_.reset(video_clock_seconds);
+                        }
+                    }
+                }
+                else
+                {
+                    while(running_.load() &&
+                        frame_generation == seek_generation_.load())
+                    {
+                        if(!wait_if_paused())
+                        {
+                            break;
+                        }
+
+                        // 与 pause() 的状态转换协调：
+                        // 只在 Playing 时启动新的计时锚点。
+                        {
+                            std::lock_guard<std::mutex> state_lock(
+                                state_mutex_);
+
+                            if(state_ == PlayerState::Playing &&
+                            !video_clock_.valid())
+                            {
+                                video_clock_.start(video_clock_seconds);
+                            }
+                        }
+
+                        if(!video_clock_.valid())
+                        {
+                            continue;
+                        }
+
+                        const double remaining_seconds =
+                            video_clock_seconds - video_clock_.seconds();
+
+                        if(remaining_seconds <= 0.0)
+                        {
+                            break;
+                        }
+
+                        const double max_step_seconds =
+                            std::chrono::duration<double>(
+                                kSyncWaitStep).count();
+
+                        const double wait_seconds =
+                            remaining_seconds < max_step_seconds
+                                ? remaining_seconds
+                                : max_step_seconds;
+
+                        std::this_thread::sleep_for(
+                            std::chrono::duration<double>(
+                                wait_seconds));
+                    }
+
+                    if(!running_.load())
+                    {
+                        exit_reason = WorkerExitReason::Cancelled;
+                        break;
+                    }
+                }
+            }
+
         }
         else if(frame->pts == AV_NOPTS_VALUE)
         {
@@ -978,13 +1078,26 @@ WorkerExitReason MediaPipeline::video_render_worker()
             continue;
         }
 
+        // Seek 可能发生在视频帧等待期间。
+        // 等待结束后，必须再次确认 generation。
+        if(frame_generation != seek_generation_.load())
+        {
+            continue;
+        }
+
+        if(!running_.load())
+        {
+            exit_reason = WorkerExitReason::Cancelled;
+            break;
+        }
+
         /*
         * 一旦真正显示了一帧，
         * 当前这一轮连续丢帧序列就结束了。
         */
         consecutive_drops = 0;
 
-        if(!video_output_->render(*frame))
+        if(!video_output_->render(*frame, frame_generation))
         {
             report_error("VideoRender", "VideoOutput render failed");
 
@@ -992,6 +1105,33 @@ WorkerExitReason MediaPipeline::video_render_worker()
 
             break;
         }
+
+        // 只有纯视频需要使用视频呈现位置作为播放进度。
+        // 带音频的媒体继续使用 Audio Clock。
+        if(!has_audio_ &&
+        frame->pts != AV_NOPTS_VALUE &&
+        video_time_base_.num > 0 &&
+        video_time_base_.den > 0)
+        {
+            const double pts_seconds = timestamp_to_seconds(frame->pts,video_time_base_);
+
+            const double raw_position = pts_seconds - video_start_seconds_;
+
+            if(std::isfinite(raw_position))
+            {
+                const double position = raw_position < 0.0 ? 0.0 : raw_position;
+
+                std::lock_guard<std::mutex> lock(seek_mutex_);
+
+                // 如果渲染过程中发生 Seek，
+                // 旧 generation 的帧不能覆盖新进度。
+                if(frame_generation == seek_generation_.load())
+                {
+                    video_position_seconds_.store(position,std::memory_order_relaxed);
+                }
+            }
+        }
+
     }
 
     LOG_INFO(

@@ -2,6 +2,9 @@
 
 #include "Common/Logger.h"
 
+#include <algorithm>
+#include <cmath>
+
 SdlVideoOutput::SdlVideoOutput() = default;
 
 SdlVideoOutput::~SdlVideoOutput()
@@ -29,13 +32,28 @@ bool SdlVideoOutput::open(int width, int height)
         return false;
     }
 
+    constexpr int kMaxWindowWidth = 960;
+    constexpr int kMaxWindowHeight = 540;
+
+    const double scale = std::min({
+        1.0,
+        static_cast<double>(kMaxWindowWidth) / width,
+        static_cast<double>(kMaxWindowHeight) / height
+    });
+
+    const int window_width =
+        std::max(1, static_cast<int>(std::lround(width * scale)));
+
+    const int window_height =
+        std::max(1, static_cast<int>(std::lround(height * scale)));
+
     window_.reset(
         SDL_CreateWindow(
             "MiniAV",
             SDL_WINDOWPOS_CENTERED,
             SDL_WINDOWPOS_CENTERED,
-            width,
-            height,
+            window_width,
+            window_height,
             SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
         )
     );
@@ -105,13 +123,6 @@ bool SdlVideoOutput::render(const AVFrame& frame)
         LOG_ERROR("SdlVideoOutput unsupported pixel format: " + std::to_string(frame.format));
 
         return false;
-    }
-
-    SDL_Event event;
-
-    while(SDL_PollEvent(&event))
-    {
-        //to do..
     }
 
     const int ret = SDL_UpdateYUVTexture(

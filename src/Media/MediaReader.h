@@ -4,6 +4,7 @@
 #include <string>
 #include "Ffmpeg/FfmpegWrapper.h"
 #include <atomic>
+#include <optional>
 
 struct PacketInfo
 {
@@ -54,16 +55,16 @@ public:
 
     void reset_stop();
 
-    int get_audio_stream_index() const;
+    std::optional<double> video_start_seconds() const;
 
+    int get_audio_stream_index() const;
     int get_video_stream_index() const;
+    std::optional<double> duration_seconds() const;
 
     AVRational get_video_time_base() const;
-
     AVRational get_audio_time_base() const;
 
     AVCodecParameters* get_audio_codec_parameters();
-
     AVCodecParameters* get_video_codec_parameters();
 
     DemuxResult process_packets();
@@ -82,4 +83,7 @@ private:
     std::atomic<bool>stop_requested_{false};
 
     AVRational audio_time_base_{0, 1};
+
+    std::optional<double> duration_seconds_;
+    
 };

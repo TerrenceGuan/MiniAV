@@ -12,6 +12,7 @@
 #include "Decoder/AudioResampler.h"
 #include "Clock/PlaybackClock.h"
 #include "Sync/VideoSync.h"
+#include "Common/PlayerState.h"
 
 #include <thread>
 #include <atomic>
@@ -27,22 +28,6 @@ enum class WorkerExitReason
 {
     Completed,
     Cancelled,
-    Error
-};
-
-enum class PlayerState
-{
-    Idle,
-    Opening,
-    Opened,
-    Preparing,
-    Ready,
-    Playing,
-    Paused,
-    Seeking,
-    Stopping,
-    Stopped,
-    Completed,
     Error
 };
 
@@ -84,6 +69,7 @@ struct PipelineMetricsSnapshot
 class MediaPipeline
 {
 public:
+
     MediaPipeline();
 
     MediaPipeline(
@@ -106,6 +92,7 @@ public:
     bool seek(double seconds);
 
     double audio_clock_seconds() const;
+    std::optional<double> duration_seconds() const;
     PlayerState state() const;
 
     PipelineExitReason exit_reason() const;
@@ -114,6 +101,8 @@ public:
 
     PipelineMetricsSnapshot metrics_snapshot() const;
     void log_cache_metrics(const char* reason);
+
+    double position_seconds() const;
 private:
     void clear_pipeline_for_seek();
     bool handle_pending_seek();
@@ -152,6 +141,7 @@ private:
     AudioResampler audio_resampler_;
 
     PlaybackClock audio_clock_;
+    PlaybackClock video_clock_;
 
     AudioQueue audio_queue_;
     std::unique_ptr<AudioOutput> audio_output_;
@@ -184,6 +174,9 @@ private:
     std::atomic<double> video_worst_late_seconds_{0.0};
     std::atomic<double> max_join_seconds_{0.0};
 
+    std::atomic<double> video_position_seconds_{0.0};
+    double video_start_seconds_ = 0.0;
+
     mutable std::mutex state_mutex_;
     mutable std::mutex join_mutex_;
     mutable std::mutex exit_mutex_;
@@ -202,4 +195,6 @@ private:
     PlayerState seek_resume_state_{PlayerState::Playing};
 
     std::optional<double> pending_seek_seconds_;
+
+
 };

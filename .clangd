@@ -1,6 +1,6 @@
 CompileFlags:
   # CMake writes the real language standard, include paths and defines here.
-  CompilationDatabase: build
+  CompilationDatabase: build-windows-ucrt64
 
 Index:
   Background: Build

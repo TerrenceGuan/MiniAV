@@ -115,6 +115,9 @@ bool MediaPipeline::open(const std::string& filename)
     video_time_base_ = reader_.get_video_time_base();
     audio_time_base_ = reader_.get_audio_time_base();
 
+    video_start_seconds_ = reader_.video_start_seconds().value_or(0.0);
+    video_position_seconds_.store(0.0, std::memory_order_relaxed);
+
     dispatcher_.set_stream_index(video_stream_index, audio_stream_index);
 
     reader_.set_packet_sink(&dispatcher_);

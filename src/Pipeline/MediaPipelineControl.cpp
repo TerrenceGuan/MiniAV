@@ -6,6 +6,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <algorithm>
+#include <cmath>
 
 namespace
 {
@@ -35,7 +37,11 @@ bool MediaPipeline::wait()
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
-        if(state_ != PlayerState::Playing)
+        if(state_ != PlayerState::Playing &&
+            state_ != PlayerState::Paused &&
+            state_ != PlayerState::Seeking &&
+            state_ != PlayerState::Stopping &&
+            state_ != PlayerState::Stopped)
         {
             LOG_ERROR(
                 std::string("wait() called in invalid state: ") +
@@ -62,7 +68,9 @@ bool MediaPipeline::wait()
             return true;
         }
 
-        if(state_ != PlayerState::Playing)
+        if(state_ != PlayerState::Playing &&
+            state_ != PlayerState::Paused &&
+            state_ != PlayerState::Seeking)
         {
             LOG_ERROR(
                 std::string("wait() finished in unexpected state: ") +
@@ -73,7 +81,10 @@ bool MediaPipeline::wait()
 
         if(reason == PipelineExitReason::Completed)
         {
-            LOG_INFO("Player state: Playing -> Completed");
+            LOG_INFO(
+                std::string("Player state: ") +
+                player_state_name(state_) +
+                " -> Completed");
 
             state_ = PlayerState::Completed;
 
@@ -161,6 +172,47 @@ double MediaPipeline::audio_clock_seconds() const
     }
 
     return audio_clock_.seconds();
+}
+
+
+double MediaPipeline::position_seconds() const
+{
+    if(has_audio_)
+    {
+        // Audio Clock 是本次播放代次内的相对时间。
+        // Seek 之后，需要加上媒体时间轴的起点。
+        std::lock_guard<std::mutex> lock(seek_mutex_);
+
+        const double origin =
+            seek_target_seconds_.load();
+
+        const double elapsed =
+            audio_clock_seconds();
+
+        const double position =
+            origin + elapsed;
+
+        if(!std::isfinite(position))
+        {
+            return 0.0;
+        }
+
+        return std::max(0.0, position);
+    }
+
+    if(has_video_)
+    {
+        return video_position_seconds_.load(
+            std::memory_order_relaxed);
+    }
+
+    return 0.0;
+}
+
+
+std::optional<double> MediaPipeline::duration_seconds() const
+{
+    return reader_.duration_seconds();
 }
 
 PlayerState MediaPipeline::state() const
@@ -321,6 +373,11 @@ bool MediaPipeline::pause()
 
     audio_clock_.pause();
 
+    if(!has_audio_)
+    {
+        video_clock_.pause();
+    }
+
     LOG_INFO("Pipeline paused");
 
     return true;
@@ -337,6 +394,11 @@ bool MediaPipeline::resume()
     audio_output_->resume();
 
     audio_clock_.resume();
+
+    if(!has_audio_)
+    {
+        video_clock_.resume();
+    }
 
     pause_cv_.notify_all();
 
@@ -435,16 +497,28 @@ bool MediaPipeline::handle_pending_seek()
         return false;
     }
 
-    seek_target_seconds_.store(*seek_target);
+    std::uint64_t next_generation;
 
-    //新时间线开始。 之后由 generation 区分 seek 前后的数据。
-    const std::uint64_t new_generation = seek_generation_.fetch_add(1) + 1;
+    {
+        std::lock_guard<std::mutex> lock(seek_mutex_);
 
-    dispatcher_.set_generation(new_generation);
+        seek_target_seconds_.store(*seek_target);
+
+        next_generation = seek_generation_.fetch_add(1) + 1;
+
+        if(video_output_)
+        {
+            video_output_->set_generation(next_generation);
+        }
+    }
+
+    dispatcher_.set_generation(next_generation);
 
     audio_clock_.invalidate();
 
-    LOG_INFO("Seek generation changed to " + std::to_string(new_generation));
+    video_clock_.invalidate();
+
+    LOG_INFO("Seek generation changed to " + std::to_string(next_generation));
 
     /*
      * 清掉仍然停留在各 Queue 中的旧时间线数据。

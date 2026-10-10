@@ -1,0 +1,632 @@
+#include "imgui.h"
+#include "imgui_impl_sdl2.h"
+#include "imgui_impl_sdlrenderer2.h"
+
+#include "Player/AsyncPlayerController.h"
+#include "Audio/SdlAudioOutput.h"
+#include "Pipeline/MediaPipeline.h"
+#include "Video/GuiVideoOutput.h"
+
+#include <libavutil/pixfmt.h>
+#include <atomic>
+#include <cmath>
+
+#include <SDL2/SDL.h>
+
+#include <iostream>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <cstdint>
+#include <mutex>
+#include <algorithm>
+#include <memory>
+
+int main()
+{
+
+    SDL_SetMainReady();
+
+    if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0)
+    {
+        std::cerr
+            << "SDL_Init failed: "
+            << SDL_GetError()
+            << '\n';
+
+        return 1;
+    }
+
+#ifdef SDL_HINT_IME_SHOW_UI
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+#endif
+
+    SDL_Window* window = SDL_CreateWindow(
+        "MiniAV GUI Prototype",
+        SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED,
+        1366,
+        768,
+        SDL_WINDOW_SHOWN |
+            SDL_WINDOW_RESIZABLE |
+            SDL_WINDOW_ALLOW_HIGHDPI
+    );
+
+    if(window == nullptr)
+    {
+        std::cerr
+            << "SDL_CreateWindow failed: "
+            << SDL_GetError()
+            << '\n';
+
+        SDL_Quit();
+
+        return 1;
+    }
+
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+
+    SDL_Renderer* renderer = SDL_CreateRenderer(
+        window,
+        -1,
+        SDL_RENDERER_ACCELERATED |
+            SDL_RENDERER_PRESENTVSYNC
+    );
+
+    if(renderer == nullptr)
+    {
+        std::cerr
+            << "SDL_CreateRenderer failed: "
+            << SDL_GetError()
+            << '\n';
+
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+
+        return 1;
+    }
+
+    IMGUI_CHECKVERSION();
+
+    ImGui::CreateContext();
+
+    ImGui::StyleColorsDark();
+
+    if(!ImGui_ImplSDL2_InitForSDLRenderer(window, renderer))
+    {
+        std::cerr << "ImGui SDL2 backend initialization failed\n";
+
+        ImGui::DestroyContext();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+
+        return 1;
+    }
+
+    if(!ImGui_ImplSDLRenderer2_Init(renderer))
+    {
+        std::cerr << "ImGui SDL renderer backend initialization failed\n";
+
+        ImGui_ImplSDL2_Shutdown();
+        ImGui::DestroyContext();
+
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+
+        return 1;
+    }
+
+    // 每次 Open 使用独立的 Mailbox。
+    // GUI 与后台线程通过 shared_ptr 安全交换会话对象。
+    std::shared_ptr<VideoFrameMailbox> active_mailbox;
+
+    auto pipeline_factory = [&active_mailbox]() -> std::unique_ptr<MediaPipeline>
+    {
+        auto mailbox = std::make_shared<VideoFrameMailbox>();
+
+        auto pipeline = std::make_unique<MediaPipeline>(
+            std::make_unique<SdlAudioOutput>(),
+            std::make_unique<GuiVideoOutput>(mailbox)
+        );
+
+        std::atomic_store(&active_mailbox, mailbox);
+
+        return pipeline;
+    };
+
+    auto controller = std::make_unique<AsyncPlayerController>(pipeline_factory);
+
+    bool running = true;
+
+    char media_path[1024] = {};
+
+    float seek_preview = 0.0F;
+    bool seek_dragging = false;
+
+    // 暂时保留模拟音量，尚未接入实际音频输出。
+    float volume = 100.0F;
+
+    auto request_close = [&]()
+    {
+        if(!running)
+        {
+            return;
+        }
+
+        running = false;
+
+        controller->request_close();
+    };
+
+    SDL_Texture* video_texture = nullptr;
+
+    int texture_width = 0;
+    int texture_height = 0;
+
+    std::shared_ptr<VideoFrameMailbox> displayed_mailbox;
+
+    std::uint64_t minimum_generation = 0;
+
+    bool waiting_for_new_session = false;
+    bool video_frame_ready = false;
+
+    auto clear_video_texture = [&]()
+    {
+        if(video_texture)
+        {
+            SDL_DestroyTexture(video_texture);
+            video_texture = nullptr;
+        }
+
+        texture_width = 0;
+        texture_height = 0;
+        video_frame_ready = false;
+    };
+
+    while(running)
+    {
+        SDL_Event event;
+
+        while(SDL_PollEvent(&event))
+        {
+            ImGui_ImplSDL2_ProcessEvent(&event);
+
+            if(event.type == SDL_QUIT)
+            {
+                request_close();
+            }
+
+            if(
+                event.type == SDL_WINDOWEVENT &&
+                event.window.event == SDL_WINDOWEVENT_CLOSE &&
+                event.window.windowID == SDL_GetWindowID(window))
+            {
+                request_close();
+            }
+        }
+
+        // 获取当前播放会话的视频 Mailbox。
+        const auto mailbox =
+            std::atomic_load(&active_mailbox);
+
+        // 新播放会话开始时，丢弃上一会话的显示资源。
+        if(mailbox != displayed_mailbox)
+        {
+            displayed_mailbox = mailbox;
+            minimum_generation = 0;
+            clear_video_texture();
+
+            if(mailbox)
+            {
+                waiting_for_new_session = false;
+            }
+        }
+
+        // GUI 主线程非阻塞获取最新视频帧。
+        if(!waiting_for_new_session && mailbox)
+        {
+            auto pending = mailbox->try_take();
+
+            if(pending &&
+            pending->data &&
+            pending->generation >= minimum_generation &&
+            pending->generation == mailbox->generation())
+            {
+                const AVFrame& frame = *pending->data;
+
+                if(frame.format == AV_PIX_FMT_YUV420P &&
+                frame.width > 0 &&
+                frame.height > 0)
+                {
+                    // 原始视频尺寸改变时，重新创建 SDL Texture。
+                    if(!video_texture ||
+                    frame.width != texture_width ||
+                    frame.height != texture_height)
+                    {
+                        clear_video_texture();
+
+                        video_texture = SDL_CreateTexture(
+                            renderer,
+                            SDL_PIXELFORMAT_IYUV,
+                            SDL_TEXTUREACCESS_STREAMING,
+                            frame.width,
+                            frame.height
+                        );
+
+                        if(video_texture)
+                        {
+                            texture_width = frame.width;
+                            texture_height = frame.height;
+                        }
+                        else
+                        {
+                            std::cerr
+                                << "SDL_CreateTexture failed: "
+                                << SDL_GetError() << '\n';
+                        }
+                    }
+
+                    // 上传前再次检查 generation。
+                    if(video_texture &&
+                    pending->generation == mailbox->generation() &&
+                    pending->generation >= minimum_generation)
+                    {
+                        if(SDL_UpdateYUVTexture(
+                            video_texture,
+                            nullptr,
+                            frame.data[0],
+                            frame.linesize[0],
+                            frame.data[1],
+                            frame.linesize[1],
+                            frame.data[2],
+                            frame.linesize[2]) == 0)
+                        {
+                            video_frame_ready = true;
+                        }
+                        else
+                        {
+                            std::cerr
+                                << "SDL_UpdateYUVTexture failed: "
+                                << SDL_GetError() << '\n';
+                        }
+                    }
+                }
+            }
+        }
+
+        ImGui_ImplSDLRenderer2_NewFrame();
+        ImGui_ImplSDL2_NewFrame();
+
+        ImGui::NewFrame();
+
+        ImGui::SetNextWindowPos(
+            ImVec2(20.0F, 20.0F),
+            ImGuiCond_FirstUseEver
+        );
+
+        ImGui::SetNextWindowSize(
+            ImVec2(500.0F, 300.0F),
+            ImGuiCond_FirstUseEver
+        );
+
+        ImGui::Begin("MiniAV Controls");
+
+        const AsyncPlayerStatus status = controller->status();
+        const PlayerSnapshot& player = status.player;
+
+        ImGui::InputText(
+            "Media Path",
+            media_path,
+            sizeof(media_path)
+        );
+
+        if(ImGui::Button("Open File"))
+        {
+            PlayerCommand command;
+            command.type = PlayerCommandType::Open;
+            command.filename = media_path;
+
+            if(controller->submit(std::move(command)))
+            {
+                waiting_for_new_session = true;
+                clear_video_texture();
+            }
+        }
+
+        ImGui::SameLine();
+
+        const bool is_playing = player.state == PlayerState::Playing;
+
+        const bool is_paused = player.state == PlayerState::Paused;
+
+        ImGui::BeginDisabled(!is_playing && !is_paused);
+
+        if(ImGui::Button(is_paused ? "Resume" : "Pause"))
+        {
+            PlayerCommand command;
+            command.type = is_paused
+                ? PlayerCommandType::Resume
+                : PlayerCommandType::Pause;
+
+            controller->submit(std::move(command));
+        }
+
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+
+        if(ImGui::Button("Stop"))
+        {
+            PlayerCommand command;
+            command.type = PlayerCommandType::Stop;
+
+            if(controller->submit(std::move(command)))
+            {
+                clear_video_texture();
+            }
+
+            waiting_for_new_session = true;
+            clear_video_texture();
+        }
+
+        ImGui::Separator();
+
+        const char* state_text = "Unknown";
+
+        switch(player.state)
+        {
+        case PlayerState::Idle:
+            state_text = "Idle";
+            break;
+        case PlayerState::Playing:
+            state_text = "Playing";
+            break;
+        case PlayerState::Paused:
+            state_text = "Paused";
+            break;
+        case PlayerState::Seeking:
+            state_text = "Seeking";
+            break;
+        case PlayerState::Stopping:
+            state_text = "Stopping";
+            break;
+        case PlayerState::Completed:
+            state_text = "Completed";
+            break;
+        case PlayerState::Error:
+            state_text = "Error";
+            break;
+        default:
+            break;
+        }
+
+        ImGui::Text("State: %s", state_text);
+
+        ImGui::Text(
+            "Position: %.2f s",
+            player.position_seconds
+        );
+
+        if(player.duration_known)
+        {
+            ImGui::Text(
+                "Duration: %.2f s",
+                player.duration_seconds
+            );
+        }
+        else
+        {
+            ImGui::TextUnformatted("Duration: Unknown");
+        }
+
+        const bool can_seek =
+            (is_playing || is_paused) &&
+            player.duration_known &&
+            player.duration_seconds > 0.0;
+
+        ImGui::BeginDisabled(!can_seek);
+
+        if(!seek_dragging)
+        {
+            seek_preview = static_cast<float>(
+                std::clamp(
+                    player.position_seconds,
+                    0.0,
+                    player.duration_known
+                        ? player.duration_seconds
+                        : 0.0
+                )
+            );
+        }
+
+        const float seek_max = static_cast<float>(
+            std::max(1.0, player.duration_seconds)
+        );
+
+        ImGui::SliderFloat(
+            "Progress",
+            &seek_preview,
+            0.0F,
+            seek_max,
+            "%.1f s"
+        );
+
+        if(ImGui::IsItemActivated())
+        {
+            seek_dragging = true;
+        }
+
+        if(ImGui::IsItemDeactivated())
+        {
+            if(seek_dragging && can_seek)
+            {
+                PlayerCommand command;
+                command.type = PlayerCommandType::Seek;
+                command.seconds = static_cast<double>(seek_preview);
+
+                const bool accepted = controller->submit(std::move(command));
+
+                if(accepted)
+                {
+                    if(displayed_mailbox)
+                    {
+                        minimum_generation =
+                            std::max(
+                                minimum_generation,
+                                displayed_mailbox->generation() + 1);
+                    }
+
+                    std::cout
+                        << "[GUI] Seek accepted, minimum_generation="
+                        << minimum_generation
+                        << '\n';
+
+                    clear_video_texture();
+                }
+
+                std::cout
+                    << "[GUI] Seek submitted: "
+                    << seek_preview
+                    << " seconds, accepted="
+                    << accepted
+                    << '\n';
+            }
+
+            seek_dragging = false;
+        }
+
+        ImGui::EndDisabled();
+
+        if(!player.error_message.empty())
+        {
+            ImGui::TextWrapped(
+                "Player Error: %s",
+                player.error_message.c_str()
+            );
+        }
+
+        if(status.command.phase == CommandPhase::Failed)
+        {
+            ImGui::TextWrapped(
+                "Command Error: %s",
+                status.command.error_message.c_str()
+            );
+        }
+
+        ImGui::Text(
+            "Pending commands: %zu",
+            status.pending_commands
+        );
+
+        ImGui::Separator();
+
+        ImGui::SliderFloat(
+            "Volume (not connected)",
+            &volume,
+            0.0F,
+            100.0F,
+            "%.0f %%"
+        );
+
+        ImGui::TextUnformatted("Video output: GUI SDL Renderer");
+
+        if(ImGui::Button("Close"))
+        {
+            request_close();
+        }
+
+        ImGui::End();
+        ImGui::Render();
+
+        SDL_RenderClear(renderer);
+
+        int output_width = 0;
+        int output_height = 0;
+
+        SDL_GetRendererOutputSize(
+            renderer,
+            &output_width,
+            &output_height
+        );
+
+        // 为左边控制面板预留空间。
+        const int panel_width = 540;
+        const int margin = 20;
+
+        SDL_Rect video_area{
+            panel_width,
+            margin,
+            std::max(1, output_width - panel_width - margin),
+            std::max(1, output_height - margin * 2)
+        };
+
+        SDL_SetRenderDrawColor(
+            renderer, 0, 0, 0, 255);
+
+        SDL_RenderFillRect(renderer, &video_area);
+
+        if(video_texture &&
+        video_frame_ready &&
+        texture_width > 0 &&
+        texture_height > 0)
+        {
+            const double scale = std::min(
+                static_cast<double>(video_area.w) / texture_width,
+                static_cast<double>(video_area.h) / texture_height
+            );
+
+            const int target_width = std::max(
+                1,
+                static_cast<int>(std::lround(
+                    texture_width * scale)));
+
+            const int target_height = std::max(
+                1,
+                static_cast<int>(std::lround(
+                    texture_height * scale)));
+
+            SDL_Rect destination{
+                video_area.x +
+                    (video_area.w - target_width) / 2,
+                video_area.y +
+                    (video_area.h - target_height) / 2,
+                target_width,
+                target_height
+            };
+
+            SDL_RenderCopy(
+                renderer,
+                video_texture,
+                nullptr,
+                &destination
+            );
+        }
+
+        ImGui_ImplSDLRenderer2_RenderDrawData(
+            ImGui::GetDrawData(),
+            renderer
+        );
+
+        SDL_RenderPresent(renderer);
+    }
+
+    // 等待真实 Controller 完成退出和资源回收。
+    controller.reset();
+
+    // SDL Texture 由 GUI 主线程销毁。
+    clear_video_texture();
+
+    ImGui_ImplSDLRenderer2_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+
+    ImGui::DestroyContext();
+
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+
+    SDL_Quit();
+
+    return 0;
+}
