@@ -556,9 +556,41 @@ namespace
         {
         }
 
+
+        bool set_volume(double volume) override
+        {
+            if(!std::isfinite(volume) ||
+            volume < 0.0 ||
+            volume > 1.0)
+            {
+                return false;
+            }
+
+            volume_ = volume;
+            return true;
+        }
+
+        void set_muted(bool muted) override
+        {
+            muted_ = muted;
+        }
+
+        double volume() const override
+        {
+            return volume_;
+        }
+
+        bool muted() const override
+        {
+            return muted_;
+        }
+
+
     private:
         bool opened_ = false;
         bool stop_requested_ = false;
+        double volume_ = 1.0;
+        bool muted_ = false;
     };
     class FailingVideoOutput : public VideoOutput
     {
@@ -674,9 +706,40 @@ namespace
         {
         }
 
+        bool set_volume(double volume) override
+        {
+            if(!std::isfinite(volume) ||
+            volume < 0.0 ||
+            volume > 1.0)
+            {
+                return false;
+            }
+
+            volume_ = volume;
+            return true;
+        }
+
+        void set_muted(bool muted) override
+        {
+            muted_ = muted;
+        }
+
+        double volume() const override
+        {
+            return volume_;
+        }
+
+        bool muted() const override
+        {
+            return muted_;
+        }
+
+
     private:
         bool opened_ = false;
         bool stop_requested_ = false;
+        double volume_ = 1.0;
+        bool muted_ = false;
     };
 
     class TestVideoOutput : public VideoOutput

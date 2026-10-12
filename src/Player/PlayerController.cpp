@@ -62,6 +62,15 @@ bool PlayerController::open(const std::string& filename)
         return false;
     }
 
+    // 新建播放会话时恢复 Controller 保存的音量状态。
+    if(!next->set_volume(volume_))
+    {
+        last_error_ = "Failed to apply saved volume";
+        return false;
+    }
+
+    next->set_muted(muted_);
+
 
     if(!next->open(filename))
     {
@@ -142,6 +151,51 @@ bool PlayerController::stop()
     return stop_locked();
 }
 
+
+bool PlayerController::set_volume(double volume)
+{
+    if(!std::isfinite(volume) || volume < 0.0 || volume > 1.0)
+    {
+        return false;
+    }
+
+    //如果底层设置失败，Controller 不应报告一个实际上没有生效的新音量。
+    std::lock_guard<std::mutex> lock(controller_mutex_);
+
+    if(pipeline_ && !pipeline_->set_volume(volume))
+    {
+        return false;
+    }
+
+    volume_ = volume;
+    return true;
+}
+
+void PlayerController::set_muted(bool muted)
+{
+    std::lock_guard<std::mutex> lock(controller_mutex_);
+
+    if(pipeline_)
+    {
+        pipeline_->set_muted(muted);
+    }
+
+    muted_ = muted;
+}
+
+double PlayerController::volume() const
+{
+    std::lock_guard<std::mutex> lock(controller_mutex_);
+    return volume_;
+}
+
+bool PlayerController::muted() const
+{
+    std::lock_guard<std::mutex> lock(controller_mutex_);
+    return muted_;
+}
+
+
 bool PlayerController::stop_locked()
 {
     if(!pipeline_)
@@ -187,6 +241,9 @@ PlayerSnapshot PlayerController::snapshot() const
 
     PlayerSnapshot result;
 
+    result.volume = volume_;
+    result.muted = muted_;
+
     if(!pipeline_)
     {
         if(!last_error_.empty())
@@ -194,9 +251,13 @@ PlayerSnapshot PlayerController::snapshot() const
             result.state = PlayerState::Error;
             result.error_message = last_error_;
         }
-
         return result;
     }
+
+
+    result.media_info = pipeline_->media_info();
+
+    result.media_info_valid = result.media_info.has_video || result.media_info.has_audio;
 
     result.state = pipeline_->state();
 

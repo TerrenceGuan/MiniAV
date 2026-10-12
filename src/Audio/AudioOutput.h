@@ -29,4 +29,14 @@ public:
     virtual void resume() = 0;
 
     virtual void reset_for_seek() = 0;
+
+    // volume 范围：[0.0, 1.0]  1.0 = 原始音量，0.0 = 无声
+    virtual bool set_volume(double volume) = 0;
+
+    // 静音与音量独立，取消静音后恢复原音量。
+    virtual void set_muted(bool muted) = 0;
+
+    virtual double volume() const = 0;
+
+    virtual bool muted() const = 0;
 };

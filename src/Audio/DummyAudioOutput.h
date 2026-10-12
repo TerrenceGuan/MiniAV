@@ -31,6 +31,12 @@ public:
 
     void reset_for_seek() override;
 
+    bool set_volume(double volume) override;
+    void set_muted(bool muted) override;
+
+    double volume() const override;
+    bool muted() const override;
+
 private:
 
     bool opened_ = false;
@@ -44,4 +50,7 @@ private:
     std::atomic<std::uint64_t> totalSamples_{0};
 
     std::uint64_t totalBytes_ = 0;
+
+    std::atomic<double> volume_{1.0};
+    std::atomic<bool> muted_{false};
 };

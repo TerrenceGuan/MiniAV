@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <cmath>
 
 bool DummyAudioOutput::open(int sample_rate,int channels)
 {
@@ -134,4 +135,30 @@ void DummyAudioOutput::resume()
 
 void DummyAudioOutput::reset_for_seek()
 {
+}
+
+bool DummyAudioOutput::set_volume(double volume)
+{
+    if(!std::isfinite(volume) || volume < 0.0 || volume > 1.0)
+    {
+        return false;
+    }
+
+    volume_.store(volume, std::memory_order_relaxed);
+    return true;
+}
+
+void DummyAudioOutput::set_muted(bool muted)
+{
+    muted_.store(muted, std::memory_order_relaxed);
+}
+
+double DummyAudioOutput::volume() const
+{
+    return volume_.load(std::memory_order_relaxed);
+}
+
+bool DummyAudioOutput::muted() const
+{
+    return muted_.load(std::memory_order_relaxed);
 }

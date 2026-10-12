@@ -58,6 +58,8 @@ target_include_directories(
     ${SDL2_INCLUDE_DIRS}
 )
 
+
+
 if(WIN32)
     target_link_directories(miniav_imgui PUBLIC ${SDL2_LIBRARY_DIRS})
     target_link_libraries(miniav_imgui PUBLIC SDL2)
@@ -143,6 +145,15 @@ target_link_libraries(
     miniav_imgui
     miniav_core
 )
+
+if(WIN32)
+    target_link_libraries(
+        miniav_gui_prototype
+        PRIVATE comdlg32
+    )
+endif()
+
+
 
 target_compile_definitions(
     miniav_gui_prototype

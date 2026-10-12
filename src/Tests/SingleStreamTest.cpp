@@ -52,9 +52,40 @@ class CountingAudioOutput final : public AudioOutput {
 
     int open_count = 0;
 
+
+    bool set_volume(double volume) override
+    {
+        if(!std::isfinite(volume) ||
+        volume < 0.0 ||
+        volume > 1.0)
+        {
+            return false;
+        }
+
+        volume_ = volume;
+        return true;
+    }
+
+    void set_muted(bool muted) override
+    {
+        muted_ = muted;
+    }
+
+    double volume() const override
+    {
+        return volume_;
+    }
+
+    bool muted() const override
+    {
+        return muted_;
+    }
+
   private:
     int sample_rate_ = 0;
     std::uint64_t total_samples_ = 0;
+    double volume_ = 1.0;
+    bool muted_ = false;
 };
 
 class CountingVideoOutput final : public VideoOutput {

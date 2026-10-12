@@ -17,14 +17,20 @@ enum class PlayerCommandType
     Pause,
     Resume,
     Seek,
-    Stop
+    Stop,
+    SetVolume,
+    SetMuted
 };
 
 struct PlayerCommand
 {
     PlayerCommandType type = PlayerCommandType::Stop;
+
     std::string filename;
     double seconds = 0.0;
+
+    double volume = 1.0;
+    bool muted = false;
 };
 //最近一条命令执行得怎么样
 enum class CommandPhase

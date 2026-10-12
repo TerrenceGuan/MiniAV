@@ -40,6 +40,12 @@ bool AsyncPlayerController::submit(PlayerCommand command)
         return false;
     }
 
+    if(command.type == PlayerCommandType::SetVolume &&
+    (!std::isfinite(command.volume) || command.volume < 0.0 || command.volume > 1.0))
+    {
+        return false;
+    }
+
     if(command.type == PlayerCommandType::Open && command.filename.empty())
     {
         return false;
@@ -58,11 +64,15 @@ bool AsyncPlayerController::submit(PlayerCommand command)
             !commands_.empty() &&
             commands_.back().command.type == PlayerCommandType::Seek;
 
+        const bool merge_volume =
+            command.type == PlayerCommandType::SetVolume &&
+            !commands_.empty() &&
+            commands_.back().command.type == PlayerCommandType::SetVolume;
+
         // Stop 可以越过尚未执行的普通命令。
         // 其他命令必须遵守队列容量限制。
-        if(command.type != PlayerCommandType::Stop &&
-           !merge_seek &&
-           commands_.size() >= kMaxPendingCommands)
+        if(command.type != PlayerCommandType::Stop && !merge_seek && !merge_volume &&
+            commands_.size() >= kMaxPendingCommands)
         {
             return false;
         }
@@ -79,7 +89,7 @@ bool AsyncPlayerController::submit(PlayerCommand command)
             commands_.clear();
             commands_.push_back(std::move(queued));
         }
-        else if(merge_seek)
+        else if(merge_seek || merge_volume )
         {
             // 只合并队尾连续的 Seek。
             commands_.back() = std::move(queued);
@@ -233,6 +243,16 @@ void AsyncPlayerController::worker_loop()
 
                 case PlayerCommandType::Stop:
                     success = controller.stop();
+                    break;
+                
+
+                case PlayerCommandType::SetVolume:
+                    success = controller.set_volume(item.command.volume);
+                    break;
+
+                case PlayerCommandType::SetMuted:
+                    controller.set_muted(item.command.muted);
+                    success = true;
                     break;
                 }
             }

@@ -454,6 +454,28 @@ bool MediaPipeline::seek(double seconds)
     return true;
 }
 
+
+bool MediaPipeline::set_volume(double volume)
+{
+    return audio_output_->set_volume(volume);
+}
+
+void MediaPipeline::set_muted(bool muted)
+{
+    audio_output_->set_muted(muted);
+}
+
+double MediaPipeline::volume() const
+{
+    return audio_output_->volume();
+}
+
+bool MediaPipeline::muted() const
+{
+    return audio_output_->muted();
+}
+
+
 void MediaPipeline::clear_pipeline_for_seek()
 {
     log_cache_metrics("before seek clear");

@@ -13,6 +13,7 @@
 #include "Clock/PlaybackClock.h"
 #include "Sync/VideoSync.h"
 #include "Common/PlayerState.h"
+#include "Media/MediaInfo.h"
 
 #include <thread>
 #include <atomic>
@@ -91,8 +92,15 @@ public:
     bool resume();
     bool seek(double seconds);
 
+    bool set_volume(double volume);
+    void set_muted(bool muted);
+
+    double volume() const;
+    bool muted() const;
+
     double audio_clock_seconds() const;
     std::optional<double> duration_seconds() const;
+    MediaInfo media_info() const;
     PlayerState state() const;
 
     PipelineExitReason exit_reason() const;
@@ -129,6 +137,7 @@ private:
 
 private:
     MediaReader reader_;
+    MediaInfo media_info_;
 
     PacketQueue video_packet_queue_;
     PacketQueue audio_packet_queue_;

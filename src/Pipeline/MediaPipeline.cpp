@@ -12,6 +12,7 @@
 #include <chrono>
 #include <mutex>
 #include <cmath>
+#include <libavcodec/avcodec.h>
 
 namespace
 {
@@ -112,6 +113,43 @@ bool MediaPipeline::open(const std::string& filename)
     has_video_ = video_stream_index >= 0;
     has_audio_ = audio_stream_index >= 0;
 
+
+    media_info_ = MediaInfo{};
+
+    // 提取视频流信息
+    if(has_video_)
+    {
+        const AVCodecParameters* params = reader_.get_video_codec_parameters();
+
+        if(params != nullptr)
+        {
+            media_info_.has_video = true;
+
+            media_info_.video_codec = avcodec_get_name(params->codec_id);
+
+            media_info_.video_width = params->width;
+            media_info_.video_height = params->height;
+        }
+    }
+
+    // 提取音频流信息
+    if(has_audio_)
+    {
+        const AVCodecParameters* params = reader_.get_audio_codec_parameters();
+
+        if(params != nullptr)
+        {
+            media_info_.has_audio = true;
+
+            media_info_.audio_codec = avcodec_get_name(params->codec_id);
+
+            media_info_.audio_sample_rate = params->sample_rate;
+
+            media_info_.audio_channels = params->ch_layout.nb_channels;
+        }
+    }
+
+
     video_time_base_ = reader_.get_video_time_base();
     audio_time_base_ = reader_.get_audio_time_base();
 
@@ -123,6 +161,10 @@ bool MediaPipeline::open(const std::string& filename)
     reader_.set_packet_sink(&dispatcher_);
 
     return transition_state(PlayerState::Opening,PlayerState::Opened);
+}
+MediaInfo MediaPipeline::media_info() const
+{
+    return media_info_;
 }
 
 bool MediaPipeline::prepare_decoder()

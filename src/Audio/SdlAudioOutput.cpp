@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
 
 namespace
 {
@@ -217,7 +221,48 @@ bool SdlAudioOutput::write(const AudioBuffer& buffer)
         return false;
     }
 
-    const int result = SDL_QueueAudio(device_id_, buffer.data.data(), static_cast<Uint32>(buffer.data.size()) );
+    
+    const double current_volume = volume_.load(std::memory_order_relaxed);
+
+    const bool current_muted = muted_.load(std::memory_order_relaxed);
+
+    const double gain = current_muted ? 0.0 : current_volume;
+
+    const void* output_data = buffer.data.data();
+
+    // 只在需要改变音量时复制 PCM。
+    // 原始音量 100% 时直接使用原始缓冲区。
+    std::vector<std::uint8_t> adjusted_pcm;
+
+    if(gain != 1.0)
+    {
+        adjusted_pcm.resize(buffer.data.size());
+
+        constexpr std::size_t kSampleBytes = sizeof(std::int16_t);
+
+        for(std::size_t offset = 0; offset < buffer.data.size(); offset += kSampleBytes)
+        {
+            std::int16_t sample = 0;
+
+            std::memcpy(&sample, buffer.data.data() + offset, kSampleBytes);
+
+            const long scaled = std::lround(static_cast<double>(sample) * gain);
+
+            const auto output_sample =
+                static_cast<std::int16_t>(std::clamp(scaled, -32768L, 32767L));
+
+            std::memcpy(adjusted_pcm.data() + offset, &output_sample, kSampleBytes);
+        }
+
+        output_data = adjusted_pcm.data();
+    }
+
+    const int result = SDL_QueueAudio(
+        device_id_,
+        output_data,
+        static_cast<Uint32>(buffer.data.size())
+    );
+
 
     if(result < 0)
     {
@@ -470,4 +515,31 @@ void SdlAudioOutput::reset_for_seek()
     frozen_clock_seconds_ = 0.0;
 
     LOG_INFO("SDL audio output reset for seek");
+}
+
+
+bool SdlAudioOutput::set_volume(double volume)
+{
+    if(!std::isfinite(volume) || volume < 0.0 || volume > 1.0)
+    {
+        return false;
+    }
+
+    volume_.store(volume, std::memory_order_relaxed);
+    return true;
+}
+
+void SdlAudioOutput::set_muted(bool muted)
+{
+    muted_.store(muted, std::memory_order_relaxed);
+}
+
+double SdlAudioOutput::volume() const
+{
+    return volume_.load(std::memory_order_relaxed);
+}
+
+bool SdlAudioOutput::muted() const
+{
+    return muted_.load(std::memory_order_relaxed);
 }

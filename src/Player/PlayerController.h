@@ -31,6 +31,12 @@ public:
     bool seek(double seconds);
     bool stop();
 
+    bool set_volume(double volume);
+    void set_muted(bool muted);
+
+    double volume() const;
+    bool muted() const;
+
     PlayerSnapshot snapshot() const;
 
 private:
@@ -49,4 +55,7 @@ private:
     std::string last_error_;
 
     PipelineFactory pipeline_factory_;
+
+    double volume_ = 1.0;
+    bool muted_ = false;
 };

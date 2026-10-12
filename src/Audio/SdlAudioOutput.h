@@ -33,6 +33,12 @@ public:
 
     void reset_for_seek() override;
 
+    bool set_volume(double volume) override;
+    void set_muted(bool muted) override;
+
+    double volume() const override;
+    bool muted() const override;
+
 private:
     bool validate_buffer(const AudioBuffer& buffer) const;
 
@@ -63,4 +69,7 @@ private:
     static constexpr Uint32 kMaxQueuedDurationMs = 200;
 
     std::atomic<bool> stop_requested_{false};
+
+    std::atomic<double> volume_{1.0};
+    std::atomic<bool> muted_{false};
 };

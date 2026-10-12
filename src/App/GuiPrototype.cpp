@@ -12,7 +12,14 @@
 #include <cmath>
 
 #include <SDL2/SDL.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
 
+#include <SDL2/SDL_syswm.h>
+#include <cstring>
+#include <string>
 #include <iostream>
 #include <atomic>
 #include <chrono>
@@ -21,6 +28,49 @@
 #include <mutex>
 #include <algorithm>
 #include <memory>
+
+
+
+#ifdef _WIN32
+
+static bool select_media_file(
+    HWND owner,
+    std::string& selected_path)
+{
+    char path[MAX_PATH] = {};
+
+    OPENFILENAMEA dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = MAX_PATH;
+
+    dialog.lpstrFilter =
+        "Media Files\0"
+        "*.mp4;*.mkv;*.mov;*.avi;*.flv;*.webm;"
+        "*.mp3;*.aac;*.m4a;*.wav;*.flac\0"
+        "All Files\0"
+        "*.*\0";
+
+    dialog.nFilterIndex = 1;
+
+    dialog.Flags =
+        OFN_FILEMUSTEXIST |
+        OFN_PATHMUSTEXIST |
+        OFN_NOCHANGEDIR |
+        OFN_EXPLORER;
+
+    if(!GetOpenFileNameA(&dialog))
+    {
+        return false;
+    }
+
+    selected_path = path;
+    return true;
+}
+
+#endif
+
 
 int main()
 {
@@ -144,9 +194,6 @@ int main()
 
     float seek_preview = 0.0F;
     bool seek_dragging = false;
-
-    // 暂时保留模拟音量，尚未接入实际音频输出。
-    float volume = 100.0F;
 
     auto request_close = [&]()
     {
@@ -322,6 +369,39 @@ int main()
             sizeof(media_path)
         );
 
+
+        #ifdef _WIN32
+
+        ImGui::SameLine();
+
+        if(ImGui::Button("Browse"))
+        {
+            std::string selected_path;
+
+            SDL_SysWMinfo wm_info{};
+            SDL_VERSION(&wm_info.version);
+
+            if(SDL_GetWindowWMInfo(window, &wm_info))
+            {
+                HWND hwnd = wm_info.info.win.window;
+
+                if(select_media_file(hwnd, selected_path))
+                {
+                    if(selected_path.size() < sizeof(media_path))
+                    {
+                        std::memcpy(
+                            media_path,
+                            selected_path.c_str(),
+                            selected_path.size() + 1
+                        );
+                    }
+                }
+            }
+        }
+
+        #endif
+
+
         if(ImGui::Button("Open File"))
         {
             PlayerCommand command;
@@ -411,15 +491,74 @@ int main()
 
         if(player.duration_known)
         {
-            ImGui::Text(
-                "Duration: %.2f s",
-                player.duration_seconds
-            );
+            ImGui::Text("Duration: %.2f s",player.duration_seconds);
         }
         else
         {
             ImGui::TextUnformatted("Duration: Unknown");
         }
+
+
+        ImGui::Separator();
+
+        if(ImGui::CollapsingHeader("Media Information",ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            if(!player.media_info_valid)
+            {
+                ImGui::TextDisabled("No media information available");
+            }
+            else
+            {
+                const MediaInfo& info = player.media_info;
+
+                if(info.has_video)
+                {
+                    ImGui::TextUnformatted("Video");
+
+                    ImGui::BulletText(
+                        "Codec: %s",
+                        info.video_codec.c_str()
+                    );
+
+                    ImGui::BulletText(
+                        "Resolution: %d x %d",
+                        info.video_width,
+                        info.video_height
+                    );
+                }
+                else
+                {
+                    ImGui::TextDisabled("Video: None");
+                }
+
+                ImGui::Spacing();
+
+                if(info.has_audio)
+                {
+                    ImGui::TextUnformatted("Audio");
+
+                    ImGui::BulletText(
+                        "Codec: %s",
+                        info.audio_codec.c_str()
+                    );
+
+                    ImGui::BulletText(
+                        "Sample Rate: %d Hz",
+                        info.audio_sample_rate
+                    );
+
+                    ImGui::BulletText(
+                        "Channels: %d",
+                        info.audio_channels
+                    );
+                }
+                else
+                {
+                    ImGui::TextDisabled("Audio: None");
+                }
+            }
+        }
+
 
         const bool can_seek =
             (is_playing || is_paused) &&
@@ -522,13 +661,33 @@ int main()
 
         ImGui::Separator();
 
-        ImGui::SliderFloat(
-            "Volume (not connected)",
-            &volume,
+        float volume_percent = static_cast<float>(player.volume * 100.0);
+
+        if(ImGui::SliderFloat(
+            "Volume",
+            &volume_percent,
             0.0F,
             100.0F,
-            "%.0f %%"
-        );
+            "%.0f%%"))
+        {
+            PlayerCommand command;
+            command.type = PlayerCommandType::SetVolume;
+            command.volume = static_cast<double>(volume_percent) / 100.0;
+
+            controller->submit(std::move(command));
+        }
+
+        bool muted = player.muted;
+
+        if(ImGui::Checkbox("Mute", &muted))
+        {
+            PlayerCommand command;
+            command.type = PlayerCommandType::SetMuted;
+            command.muted = muted;
+
+            controller->submit(std::move(command));
+        }
+
 
         ImGui::TextUnformatted("Video output: GUI SDL Renderer");
 
