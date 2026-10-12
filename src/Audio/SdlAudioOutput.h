@@ -63,6 +63,9 @@ private:
     //所有成功交给 SDL_QueueAudio 的 sample frame 数
     std::uint64_t total_submitted_samples_ = 0;
 
+    // 仅在 mutex_ 保护下访问，用于限制诊断日志频率。
+    std::uint64_t write_count_ = 0;
+
     //设备关闭以后保留下来的最终 clock
     double frozen_clock_seconds_ = 0.0;
 

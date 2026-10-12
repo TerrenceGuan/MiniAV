@@ -1,13 +1,12 @@
+#include "Audio/PcmGain.h"
 #include "Audio/SdlAudioOutput.h"
 #include "Common/Logger.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
-#include <algorithm>
-#include <cmath>
-#include <cstring>
 #include <vector>
 
 namespace
@@ -118,6 +117,7 @@ bool SdlAudioOutput::open(int sample_rate, int channels)
     channels_ = channels;
     device_samples_ = obtained.samples;
     total_submitted_samples_ = 0;
+    write_count_ = 0;
     frozen_clock_seconds_ = 0.0;
 
     const std::uint64_t bytesPerSecond =
@@ -236,22 +236,13 @@ bool SdlAudioOutput::write(const AudioBuffer& buffer)
 
     if(gain != 1.0)
     {
-        adjusted_pcm.resize(buffer.data.size());
-
-        constexpr std::size_t kSampleBytes = sizeof(std::int16_t);
-
-        for(std::size_t offset = 0; offset < buffer.data.size(); offset += kSampleBytes)
+        if(!scale_s16_pcm(
+            buffer.data,
+            gain,
+            adjusted_pcm))
         {
-            std::int16_t sample = 0;
-
-            std::memcpy(&sample, buffer.data.data() + offset, kSampleBytes);
-
-            const long scaled = std::lround(static_cast<double>(sample) * gain);
-
-            const auto output_sample =
-                static_cast<std::int16_t>(std::clamp(scaled, -32768L, 32767L));
-
-            std::memcpy(adjusted_pcm.data() + offset, &output_sample, kSampleBytes);
+            LOG_ERROR("Failed to scale S16 PCM");
+            return false;
         }
 
         output_data = adjusted_pcm.data();
@@ -273,10 +264,9 @@ bool SdlAudioOutput::write(const AudioBuffer& buffer)
 
     total_submitted_samples_ += static_cast<std::uint64_t>(buffer.samples);
 
-    static std::uint64_t writeCount = 0;
-    ++writeCount;
+    ++write_count_;
 
-    if(writeCount <= 5 || writeCount % 50 == 0)
+    if(write_count_ <= 5 || write_count_ % 50 == 0)
     {
         const Uint32 queuedBytes =
             SDL_GetQueuedAudioSize(device_id_);
@@ -286,7 +276,7 @@ bool SdlAudioOutput::write(const AudioBuffer& buffer)
 
         LOG_INFO(
             "Audio write: count=" +
-            std::to_string(writeCount) +
+            std::to_string(write_count_) +
             ", bufferSamples=" +
             std::to_string(buffer.samples) +
             ", totalSubmitted=" +

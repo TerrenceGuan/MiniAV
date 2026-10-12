@@ -7,11 +7,100 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(MINIAV_ENABLE_ASAN "Enable AddressSanitizer with GCC/Clang" OFF)
+option(MINIAV_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer with GCC/Clang" OFF)
+
+include(cmake/MiniAVSanitizers.cmake)
+miniav_configure_sanitizers(miniav_sanitizers)
+
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+
+# Some Windows pkg-config installations spell the compiler's implicit include
+# root as "bin/../include". Re-adding that directory with -isystem breaks
+# libstdc++ headers that use include_next (for example <cstdlib>). Keep the
+# imported target portable by dropping only paths the active compiler already
+# searches implicitly.
+function(miniav_filter_implicit_include_directories output_variable)
+    set(miniav_filtered_include_directories)
+
+    foreach(miniav_include_directory IN LISTS ARGN)
+        set(miniav_normalized_include "${miniav_include_directory}")
+        cmake_path(
+            NORMAL_PATH
+            miniav_normalized_include
+            OUTPUT_VARIABLE miniav_normalized_include
+        )
+        if(WIN32)
+            string(TOLOWER "${miniav_normalized_include}" miniav_normalized_include)
+        endif()
+
+        set(miniav_is_implicit FALSE)
+
+        foreach(miniav_implicit_directory IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+            set(miniav_normalized_implicit "${miniav_implicit_directory}")
+            cmake_path(
+                NORMAL_PATH
+                miniav_normalized_implicit
+                OUTPUT_VARIABLE miniav_normalized_implicit
+            )
+            if(WIN32)
+                string(TOLOWER "${miniav_normalized_implicit}" miniav_normalized_implicit)
+            endif()
+
+            if(miniav_normalized_include STREQUAL miniav_normalized_implicit)
+                set(miniav_is_implicit TRUE)
+                break()
+            endif()
+        endforeach()
+
+        if(NOT miniav_is_implicit)
+            list(APPEND
+                miniav_filtered_include_directories
+                "${miniav_include_directory}"
+            )
+        endif()
+    endforeach()
+
+    set(
+        ${output_variable}
+        "${miniav_filtered_include_directories}"
+        PARENT_SCOPE
+    )
+endfunction()
+
+function(miniav_remove_implicit_include_directories target_name)
+    get_target_property(
+        miniav_target_include_directories
+        ${target_name}
+        INTERFACE_INCLUDE_DIRECTORIES
+    )
+
+    if(NOT miniav_target_include_directories)
+        return()
+    endif()
+
+    miniav_filter_implicit_include_directories(
+        miniav_filtered_include_directories
+        ${miniav_target_include_directories}
+    )
+
+    set_target_properties(
+        ${target_name}
+        PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${miniav_filtered_include_directories}"
+    )
+endfunction()
+
+miniav_remove_implicit_include_directories(PkgConfig::FFMPEG)
+miniav_remove_implicit_include_directories(PkgConfig::SDL2)
+miniav_filter_implicit_include_directories(
+    MINIAV_SDL2_INCLUDE_DIRS
+    ${SDL2_INCLUDE_DIRS}
+)
 
 function(miniav_enable_warnings target_name)
     if(MSVC)
@@ -55,16 +144,16 @@ target_include_directories(
     ${imgui_SOURCE_DIR}
     ${imgui_SOURCE_DIR}/backends
     PRIVATE
-    ${SDL2_INCLUDE_DIRS}
+    ${MINIAV_SDL2_INCLUDE_DIRS}
 )
 
 
 
 if(WIN32)
     target_link_directories(miniav_imgui PUBLIC ${SDL2_LIBRARY_DIRS})
-    target_link_libraries(miniav_imgui PUBLIC SDL2)
+    target_link_libraries(miniav_imgui PUBLIC SDL2 miniav_sanitizers)
 else()
-    target_link_libraries(miniav_imgui PUBLIC PkgConfig::SDL2)
+    target_link_libraries(miniav_imgui PUBLIC PkgConfig::SDL2 miniav_sanitizers)
 endif()
 
 miniav_enable_warnings(miniav_imgui)
@@ -105,7 +194,7 @@ target_include_directories(
     PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     PRIVATE
-    ${SDL2_INCLUDE_DIRS}
+    ${MINIAV_SDL2_INCLUDE_DIRS}
 )
 
 target_link_libraries(
@@ -113,6 +202,7 @@ target_link_libraries(
     PUBLIC
     PkgConfig::FFMPEG
     Threads::Threads
+    miniav_sanitizers
 )
 
 if(WIN32)
@@ -373,6 +463,18 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 
+    # These tests construct the real SDL audio/video outputs.  Keep them from
+    # competing for the same process-external devices during parallel CTest
+    # runs; the pure headless tests remain fully parallel.
+    set_tests_properties(
+        player_state
+        player_controller
+        async_player_controller
+        integration_regression
+        PROPERTIES
+        RESOURCE_LOCK miniav_sdl_io
+    )
+
     add_executable(
         miniav_stability
         src/Tests/StabilityRunner.cpp
@@ -437,4 +539,57 @@ if(BUILD_TESTING)
         unit
         10
 )
+
+
+    add_executable(
+        pcm_gain_test
+        src/Tests/PcmGainTest.cpp
+    )
+
+    target_link_libraries(
+        pcm_gain_test
+        PRIVATE miniav_core
+    )
+
+    miniav_enable_warnings(pcm_gain_test)
+
+    miniav_register_test(
+        pcm_gain
+        pcm_gain_test
+        unit
+        10
+    )
+
+    add_executable(
+        r5_concurrency_test
+        src/Tests/R5ConcurrencyTest.cpp
+    )
+
+    target_link_libraries(
+        r5_concurrency_test
+        PRIVATE miniav_core
+    )
+
+    miniav_enable_warnings(r5_concurrency_test)
+
+    add_test(
+        NAME r5_concurrency
+        COMMAND
+        r5_concurrency_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/samples/Test96.mp4"
+        "${MINIAV_GENERATED_MEDIA_DIR}/audio-only.m4a"
+        "${MINIAV_GENERATED_MEDIA_DIR}/corrupt-payload.mp4"
+    )
+
+    set_tests_properties(
+        r5_concurrency
+        PROPERTIES
+        FIXTURES_REQUIRED generated_media
+        LABELS "integration;r5"
+        TIMEOUT 120
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    miniav_configure_test_runtime(r5_concurrency)
+
 endif()

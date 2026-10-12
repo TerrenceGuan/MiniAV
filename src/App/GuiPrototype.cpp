@@ -21,12 +21,13 @@
 #include <cstring>
 #include <string>
 #include <iostream>
-#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cstdint>
 #include <mutex>
 #include <algorithm>
+#include <exception>
+#include <limits>
 #include <memory>
 
 
@@ -71,9 +72,198 @@ static bool select_media_file(
 
 #endif
 
-
-int main()
+namespace
 {
+
+struct GuiDiagnosticsConfig
+{
+    bool enabled = false;
+    std::string media_path;
+    int cycles = 0;
+    std::chrono::milliseconds play_duration{0};
+    std::chrono::milliseconds idle_duration{0};
+    std::chrono::milliseconds settle_duration{0};
+};
+
+bool parse_nonnegative_int(
+    const char* text,
+    int& value)
+{
+    try
+    {
+        const std::string input(text);
+        std::size_t consumed = 0;
+        const long parsed = std::stol(input, &consumed);
+
+        if(consumed != input.size() ||
+           parsed < 0 ||
+           parsed > std::numeric_limits<int>::max())
+        {
+            return false;
+        }
+
+        value = static_cast<int>(parsed);
+        return true;
+    }
+    catch(const std::exception&)
+    {
+        return false;
+    }
+}
+
+bool parse_diagnostics_arguments(
+    int argc,
+    char* argv[],
+    GuiDiagnosticsConfig& config,
+    std::string& error)
+{
+    int play_milliseconds = 0;
+    int idle_milliseconds = 0;
+    int settle_milliseconds = 0;
+
+    for(int index = 1; index < argc; ++index)
+    {
+        const std::string argument(argv[index]);
+
+        auto require_value = [&]() -> const char*
+        {
+            if(index + 1 >= argc)
+            {
+                return nullptr;
+            }
+
+            ++index;
+            return argv[index];
+        };
+
+        if(argument == "--diagnostic-media")
+        {
+            const char* value = require_value();
+
+            if(!value)
+            {
+                error = "--diagnostic-media requires a path";
+                return false;
+            }
+
+            config.media_path = value;
+            config.enabled = true;
+        }
+        else if(argument == "--diagnostic-cycles")
+        {
+            const char* value = require_value();
+
+            if(!value || !parse_nonnegative_int(value, config.cycles))
+            {
+                error = "--diagnostic-cycles requires a non-negative integer";
+                return false;
+            }
+
+            config.enabled = true;
+        }
+        else if(argument == "--diagnostic-play-ms")
+        {
+            const char* value = require_value();
+
+            if(!value || !parse_nonnegative_int(value, play_milliseconds))
+            {
+                error = "--diagnostic-play-ms requires a non-negative integer";
+                return false;
+            }
+
+            config.enabled = true;
+        }
+        else if(argument == "--diagnostic-idle-ms")
+        {
+            const char* value = require_value();
+
+            if(!value || !parse_nonnegative_int(value, idle_milliseconds))
+            {
+                error = "--diagnostic-idle-ms requires a non-negative integer";
+                return false;
+            }
+
+            config.enabled = true;
+        }
+        else if(argument == "--diagnostic-settle-ms")
+        {
+            const char* value = require_value();
+
+            if(!value || !parse_nonnegative_int(value, settle_milliseconds))
+            {
+                error = "--diagnostic-settle-ms requires a non-negative integer";
+                return false;
+            }
+
+            config.enabled = true;
+        }
+        else
+        {
+            error = "unknown argument: " + argument;
+            return false;
+        }
+    }
+
+    config.play_duration =
+        std::chrono::milliseconds(play_milliseconds);
+    config.idle_duration =
+        std::chrono::milliseconds(idle_milliseconds);
+    config.settle_duration =
+        std::chrono::milliseconds(settle_milliseconds);
+
+    if(!config.enabled)
+    {
+        return true;
+    }
+
+    if(config.cycles > 0 &&
+       (config.media_path.empty() || play_milliseconds <= 0))
+    {
+        error = "diagnostic cycles require --diagnostic-media and a positive --diagnostic-play-ms";
+        return false;
+    }
+
+    if(config.cycles == 0 && idle_milliseconds <= 0)
+    {
+        error = "zero diagnostic cycles require a positive --diagnostic-idle-ms";
+        return false;
+    }
+
+    return true;
+}
+
+enum class GuiDiagnosticPhase
+{
+    Disabled,
+    Idle,
+    SubmitOpen,
+    WaitPlaying,
+    Playing,
+    WaitStopped,
+    FinalSettle
+};
+
+} // namespace
+
+
+int main(int argc, char* argv[])
+{
+
+    GuiDiagnosticsConfig diagnostics;
+    std::string diagnostics_error;
+
+    if(!parse_diagnostics_arguments(
+           argc,
+           argv,
+           diagnostics,
+           diagnostics_error))
+    {
+        std::cerr
+            << "GUI diagnostics argument error: "
+            << diagnostics_error
+            << '\n';
+        return 2;
+    }
 
     SDL_SetMainReady();
 
@@ -192,6 +382,29 @@ int main()
 
     char media_path[1024] = {};
 
+    if(diagnostics.enabled &&
+       diagnostics.media_path.size() >= sizeof(media_path))
+    {
+        std::cerr << "Diagnostic media path is too long\n";
+        controller->request_close();
+        controller.reset();
+        ImGui_ImplSDLRenderer2_Shutdown();
+        ImGui_ImplSDL2_Shutdown();
+        ImGui::DestroyContext();
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 2;
+    }
+
+    if(diagnostics.enabled && !diagnostics.media_path.empty())
+    {
+        std::memcpy(
+            media_path,
+            diagnostics.media_path.c_str(),
+            diagnostics.media_path.size() + 1);
+    }
+
     float seek_preview = 0.0F;
     bool seek_dragging = false;
 
@@ -218,6 +431,28 @@ int main()
 
     bool waiting_for_new_session = false;
     bool video_frame_ready = false;
+
+    GuiDiagnosticPhase diagnostic_phase =
+        diagnostics.enabled
+            ? (diagnostics.idle_duration.count() > 0
+                ? GuiDiagnosticPhase::Idle
+                : GuiDiagnosticPhase::SubmitOpen)
+            : GuiDiagnosticPhase::Disabled;
+
+    int diagnostic_completed_cycles = 0;
+    int diagnostic_exit_code = 0;
+    std::size_t diagnostic_volume_updates = 0;
+    bool diagnostic_idle_completed =
+        diagnostics.idle_duration.count() == 0;
+    bool diagnostic_settle_completed =
+        diagnostics.cycles == 0 ||
+        diagnostics.settle_duration.count() == 0;
+
+    const auto diagnostic_started_at =
+        std::chrono::steady_clock::now();
+    auto diagnostic_play_started_at = diagnostic_started_at;
+    auto diagnostic_last_volume_update = diagnostic_started_at;
+    auto diagnostic_deadline = diagnostic_started_at;
 
     auto clear_video_texture = [&]()
     {
@@ -362,6 +597,215 @@ int main()
 
         const AsyncPlayerStatus status = controller->status();
         const PlayerSnapshot& player = status.player;
+
+        if(diagnostics.enabled)
+        {
+            const auto now = std::chrono::steady_clock::now();
+
+            auto fail_diagnostics = [&](const std::string& message)
+            {
+                std::cerr
+                    << "GUI_DIAGNOSTIC_ERROR "
+                    << message
+                    << '\n';
+                diagnostic_exit_code = 1;
+                request_close();
+            };
+
+            switch(diagnostic_phase)
+            {
+            case GuiDiagnosticPhase::Idle:
+                if(now - diagnostic_started_at >= diagnostics.idle_duration)
+                {
+                    diagnostic_idle_completed = true;
+
+                    std::cout
+                        << "GUI_DIAGNOSTIC idleComplete milliseconds="
+                        << diagnostics.idle_duration.count()
+                        << '\n';
+
+                    if(diagnostics.cycles == 0)
+                    {
+                        request_close();
+                    }
+                    else
+                    {
+                        diagnostic_phase = GuiDiagnosticPhase::SubmitOpen;
+                    }
+                }
+                break;
+
+            case GuiDiagnosticPhase::SubmitOpen:
+            {
+                PlayerCommand command;
+                command.type = PlayerCommandType::Open;
+                command.filename = diagnostics.media_path;
+
+                if(!controller->submit(std::move(command)))
+                {
+                    fail_diagnostics("Open command was rejected");
+                    break;
+                }
+
+                waiting_for_new_session = true;
+                clear_video_texture();
+                diagnostic_deadline = now + std::chrono::seconds(15);
+                diagnostic_phase = GuiDiagnosticPhase::WaitPlaying;
+                break;
+            }
+
+            case GuiDiagnosticPhase::WaitPlaying:
+                if(player.state == PlayerState::Playing)
+                {
+                    diagnostic_play_started_at = now;
+                    diagnostic_last_volume_update = now;
+
+                    PlayerCommand volume_command;
+                    volume_command.type = PlayerCommandType::SetVolume;
+                    volume_command.volume = static_cast<double>(
+                        diagnostic_volume_updates % 11) / 10.0;
+
+                    if(!controller->submit(std::move(volume_command)))
+                    {
+                        fail_diagnostics(
+                            "Initial runtime volume command was rejected");
+                        break;
+                    }
+
+                    ++diagnostic_volume_updates;
+                    diagnostic_phase = GuiDiagnosticPhase::Playing;
+                }
+                else if(player.state == PlayerState::Error)
+                {
+                    fail_diagnostics(
+                        "Open failed: " + player.error_message);
+                }
+                else if(now >= diagnostic_deadline)
+                {
+                    fail_diagnostics("Timed out waiting for Playing");
+                }
+                break;
+
+            case GuiDiagnosticPhase::Playing:
+                if(player.state == PlayerState::Error)
+                {
+                    fail_diagnostics(
+                        "Playback failed: " + player.error_message);
+                }
+                else if(player.state == PlayerState::Completed)
+                {
+                    fail_diagnostics(
+                        "Media reached EOF before the requested diagnostic interval");
+                }
+                else if(now - diagnostic_play_started_at >=
+                        diagnostics.play_duration)
+                {
+                    PlayerCommand command;
+                    command.type = PlayerCommandType::Stop;
+
+                    if(!controller->submit(std::move(command)))
+                    {
+                        fail_diagnostics("Stop command was rejected");
+                        break;
+                    }
+
+                    waiting_for_new_session = true;
+                    clear_video_texture();
+                    diagnostic_deadline = now + std::chrono::seconds(15);
+                    diagnostic_phase = GuiDiagnosticPhase::WaitStopped;
+                }
+                else if(now - diagnostic_last_volume_update >=
+                        std::chrono::milliseconds(250))
+                {
+                    PlayerCommand volume_command;
+                    volume_command.type = PlayerCommandType::SetVolume;
+                    volume_command.volume = static_cast<double>(
+                        diagnostic_volume_updates % 11) / 10.0;
+
+                    if(!controller->submit(std::move(volume_command)))
+                    {
+                        fail_diagnostics(
+                            "Runtime volume command was rejected");
+                        break;
+                    }
+
+                    ++diagnostic_volume_updates;
+                    diagnostic_last_volume_update = now;
+
+                    if(diagnostic_volume_updates % 8 == 0)
+                    {
+                        PlayerCommand mute_command;
+                        mute_command.type = PlayerCommandType::SetMuted;
+                        mute_command.muted =
+                            (diagnostic_volume_updates / 8) % 2 != 0;
+
+                        if(!controller->submit(std::move(mute_command)))
+                        {
+                            fail_diagnostics(
+                                "Runtime mute command was rejected");
+                        }
+                    }
+                }
+                break;
+
+            case GuiDiagnosticPhase::WaitStopped:
+                if(player.state == PlayerState::Stopped)
+                {
+                    ++diagnostic_completed_cycles;
+
+                    std::cout
+                        << "GUI_DIAGNOSTIC cycle="
+                        << diagnostic_completed_cycles
+                        << "/"
+                        << diagnostics.cycles
+                        << '\n';
+
+                    if(diagnostic_completed_cycles >= diagnostics.cycles)
+                    {
+                        if(diagnostics.settle_duration.count() > 0)
+                        {
+                            diagnostic_deadline =
+                                now + diagnostics.settle_duration;
+                            diagnostic_phase =
+                                GuiDiagnosticPhase::FinalSettle;
+                        }
+                        else
+                        {
+                            request_close();
+                        }
+                    }
+                    else
+                    {
+                        diagnostic_phase = GuiDiagnosticPhase::SubmitOpen;
+                    }
+                }
+                else if(player.state == PlayerState::Error)
+                {
+                    fail_diagnostics(
+                        "Stop failed: " + player.error_message);
+                }
+                else if(now >= diagnostic_deadline)
+                {
+                    fail_diagnostics("Timed out waiting for Stopped");
+                }
+                break;
+
+            case GuiDiagnosticPhase::FinalSettle:
+                if(now >= diagnostic_deadline)
+                {
+                    diagnostic_settle_completed = true;
+                    std::cout
+                        << "GUI_DIAGNOSTIC settleComplete milliseconds="
+                        << diagnostics.settle_duration.count()
+                        << '\n';
+                    request_close();
+                }
+                break;
+
+            case GuiDiagnosticPhase::Disabled:
+                break;
+            }
+        }
 
         ImGui::InputText(
             "Media Path",
@@ -787,5 +1231,33 @@ int main()
 
     SDL_Quit();
 
-    return 0;
+    if(diagnostics.enabled)
+    {
+        if(diagnostic_exit_code == 0 &&
+           (!diagnostic_idle_completed ||
+            !diagnostic_settle_completed ||
+            diagnostic_completed_cycles != diagnostics.cycles))
+        {
+            diagnostic_exit_code = 1;
+        }
+
+        std::cout
+            << "GUI_DIAGNOSTIC_SUMMARY completedCycles="
+            << diagnostic_completed_cycles
+            << " requestedCycles="
+            << diagnostics.cycles
+            << " volumeUpdates="
+            << diagnostic_volume_updates
+            << " settleCompleted="
+            << (diagnostic_settle_completed ? "true" : "false")
+            << " elapsedSeconds="
+            << std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() -
+                   diagnostic_started_at).count()
+            << " exitCode="
+            << diagnostic_exit_code
+            << '\n';
+    }
+
+    return diagnostic_exit_code;
 }

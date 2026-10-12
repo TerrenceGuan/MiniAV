@@ -10,7 +10,7 @@
 #include <iostream>
 #include <chrono>
 #include <thread>
-
+#include <limits>
 
 namespace
 {
@@ -570,6 +570,299 @@ bool test_reopen_after_completed()
 }
 
 
+
+bool test_media_info_lifecycle()
+{
+    PlayerController controller;
+
+    // 1. 初始状态：不存在有效媒体信息。
+    const auto initial = controller.snapshot();
+
+    if(initial.media_info_valid ||
+       initial.media_info.has_video ||
+       initial.media_info.has_audio)
+    {
+        std::cerr << "MediaInfo: initial state not empty\n";
+        return false;
+    }
+
+    // 2. 成功打开媒体 A。
+    if(!controller.open(kMediaPath))
+    {
+        std::cerr << "MediaInfo: first Open failed\n";
+        return false;
+    }
+
+    const auto opened = controller.snapshot();
+    const auto& info = opened.media_info;
+
+    if(!opened.media_info_valid ||
+       (!info.has_video && !info.has_audio))
+    {
+        std::cerr << "MediaInfo: missing stream information\n";
+        controller.stop();
+        return false;
+    }
+
+    if(info.has_video &&
+       (info.video_codec.empty() ||
+        info.video_width <= 0 ||
+        info.video_height <= 0))
+    {
+        std::cerr << "MediaInfo: invalid video metadata\n";
+        controller.stop();
+        return false;
+    }
+
+    if(info.has_audio &&
+       (info.audio_codec.empty() ||
+        info.audio_sample_rate <= 0 ||
+        info.audio_channels <= 0))
+    {
+        std::cerr << "MediaInfo: invalid audio metadata\n";
+        controller.stop();
+        return false;
+    }
+
+    // 保留信息副本，之后检查生命周期。
+    const MediaInfo saved_info = info;
+
+    // 3. Stop 不销毁 Pipeline，信息应继续保留。
+    if(!controller.stop())
+    {
+        std::cerr << "MediaInfo: Stop failed\n";
+        return false;
+    }
+
+    const auto stopped = controller.snapshot();
+
+    if(stopped.state != PlayerState::Stopped ||
+       !stopped.media_info_valid ||
+       stopped.media_info.video_codec != saved_info.video_codec ||
+       stopped.media_info.audio_codec != saved_info.audio_codec ||
+       stopped.media_info.video_width != saved_info.video_width ||
+       stopped.media_info.video_height != saved_info.video_height ||
+       stopped.media_info.audio_sample_rate !=
+           saved_info.audio_sample_rate ||
+       stopped.media_info.audio_channels !=
+           saved_info.audio_channels)
+    {
+        std::cerr << "MediaInfo: changed after Stop\n";
+        return false;
+    }
+
+    // 4. 打开不存在的 B：必须释放 A 的会话。
+    if(controller.open(
+           "nonexistent_media_info_r5_test.mp4"))
+    {
+        std::cerr << "MediaInfo: missing file unexpectedly opened\n";
+        controller.stop();
+        return false;
+    }
+
+    const auto failed = controller.snapshot();
+
+    if(failed.state != PlayerState::Error ||
+       failed.error_message.empty() ||
+       failed.media_info_valid ||
+       failed.media_info.has_video ||
+       failed.media_info.has_audio)
+    {
+        std::cerr << "MediaInfo: stale data after failed Open\n";
+        return false;
+    }
+
+    // 5. 错误恢复：重新打开正常媒体 A。
+    if(!controller.open(kMediaPath))
+    {
+        std::cerr << "MediaInfo: recovery Open failed\n";
+        return false;
+    }
+
+    const auto recovered = controller.snapshot();
+
+    if(recovered.state != PlayerState::Playing ||
+       !recovered.media_info_valid ||
+       !recovered.error_message.empty() ||
+       recovered.media_info.video_codec !=
+           saved_info.video_codec ||
+       recovered.media_info.audio_codec !=
+           saved_info.audio_codec)
+    {
+        std::cerr << "MediaInfo: recovery snapshot invalid\n";
+        controller.stop();
+        return false;
+    }
+
+    if(!controller.stop())
+    {
+        std::cerr << "MediaInfo: final Stop failed\n";
+        return false;
+    }
+
+    std::cout << "MediaInfo lifecycle passed\n";
+    return true;
+}
+
+
+bool test_volume_mute_across_sessions()
+{
+    PlayerController controller;
+
+    const auto initial = controller.snapshot();
+
+    // 1. 初始状态。
+    if(initial.volume != 1.0 || initial.muted)
+    {
+        std::cerr << "Volume: invalid initial state\n";
+        return false;
+    }
+
+    // 2. 尚未 Open，也允许设置音量和静音。
+    if(!controller.set_volume(0.5))
+    {
+        std::cerr << "Volume: initial set failed\n";
+        return false;
+    }
+
+    controller.set_muted(true);
+
+    if(controller.volume() != 0.5 ||
+       !controller.muted())
+    {
+        std::cerr << "Volume: initial settings not saved\n";
+        return false;
+    }
+
+    // 3. 第一次 Open：检查状态传入新会话。
+    if(!controller.open(kMediaPath))
+    {
+        std::cerr << "Volume: first Open failed\n";
+        return false;
+    }
+
+    auto snapshot = controller.snapshot();
+
+    if(snapshot.volume != 0.5 || !snapshot.muted)
+    {
+        std::cerr << "Volume: settings lost after Open\n";
+        controller.stop();
+        return false;
+    }
+
+    // 4. Stop 后，Controller 必须保留设置。
+    if(!controller.stop())
+    {
+        std::cerr << "Volume: first Stop failed\n";
+        return false;
+    }
+
+    snapshot = controller.snapshot();
+
+    if(snapshot.volume != 0.5 || !snapshot.muted)
+    {
+        std::cerr << "Volume: settings lost after Stop\n";
+        return false;
+    }
+
+    // 5. 再次 Open，新的 Pipeline 仍应使用旧设置。
+    if(!controller.open(kMediaPath))
+    {
+        std::cerr << "Volume: second Open failed\n";
+        return false;
+    }
+
+    snapshot = controller.snapshot();
+
+    if(snapshot.volume != 0.5 || !snapshot.muted)
+    {
+        std::cerr << "Volume: settings lost after reopen\n";
+        controller.stop();
+        return false;
+    }
+
+    // 6. 取消静音不能改变原来的音量。
+    controller.set_muted(false);
+
+    snapshot = controller.snapshot();
+
+    if(snapshot.volume != 0.5 || snapshot.muted)
+    {
+        std::cerr << "Volume: unmute did not preserve volume\n";
+        controller.stop();
+        return false;
+    }
+
+    // 7. 非法 Volume 必须被拒绝，旧值不能变化。
+    if(controller.set_volume(-0.1) ||
+       controller.set_volume(1.1) ||
+       controller.set_volume(
+           std::numeric_limits<double>::quiet_NaN()) ||
+       controller.set_volume(
+           std::numeric_limits<double>::infinity()))
+    {
+        std::cerr << "Volume: invalid value accepted\n";
+        controller.stop();
+        return false;
+    }
+
+    snapshot = controller.snapshot();
+
+    if(snapshot.volume != 0.5 || snapshot.muted)
+    {
+        std::cerr << "Volume: invalid value changed settings\n";
+        controller.stop();
+        return false;
+    }
+
+    // 8. Open 不存在的媒体失败，但用户设置应保留。
+    if(controller.open(
+           "nonexistent_volume_r5_test.mp4"))
+    {
+        std::cerr << "Volume: invalid media unexpectedly opened\n";
+        controller.stop();
+        return false;
+    }
+
+    snapshot = controller.snapshot();
+
+    if(snapshot.state != PlayerState::Error ||
+       snapshot.volume != 0.5 ||
+       snapshot.muted)
+    {
+        std::cerr << "Volume: state lost after failed Open\n";
+        return false;
+    }
+
+    // 9. 错误恢复后，仍然保留用户设置。
+    if(!controller.open(kMediaPath))
+    {
+        std::cerr << "Volume: recovery Open failed\n";
+        return false;
+    }
+
+    snapshot = controller.snapshot();
+
+    if(snapshot.state != PlayerState::Playing ||
+       snapshot.volume != 0.5 ||
+       snapshot.muted ||
+       !snapshot.error_message.empty())
+    {
+        std::cerr << "Volume: recovery snapshot invalid\n";
+        controller.stop();
+        return false;
+    }
+
+    if(!controller.stop())
+    {
+        std::cerr << "Volume: final Stop failed\n";
+        return false;
+    }
+
+    std::cout << "Volume/Mute session test passed\n";
+    return true;
+}
+
 }
 
 int main()
@@ -584,7 +877,9 @@ int main()
        !test_natural_eof() || 
        !test_immediate_stop() || 
        !test_reopen_after_completed() || 
-       !test_runtime_error_then_reopen())
+       !test_runtime_error_then_reopen() ||
+       !test_media_info_lifecycle() ||
+       !test_volume_mute_across_sessions())
     {
         return 1;
     }
