@@ -5,7 +5,7 @@
 #include <chrono>
 #include <thread>
 
-constexpr const char* kTestMediaPath = "samples/Test96.mp4";
+constexpr const char* kTestMediaPath = "samples/BeatTest.mp4";
 
 bool prepare_pipeline(MediaPipeline& pipeline)
 {
@@ -284,6 +284,13 @@ namespace
         if(!pipeline.start())
         {
             std::cerr << "wait transition: start failed\n";
+            return false;
+        }
+
+        if(!pipeline.seek(38.0))
+        {
+            std::cerr << "wait transition: near-end seek failed\n";
+            pipeline.stop();
             return false;
         }
 

@@ -1,7 +1,7 @@
 param(
     [string]$BuildDir = "build-windows-ucrt64",
-    [string]$Media = "samples/Test96.mp4",
-    [string]$SecondaryMedia = "samples/Beat.mkv",
+    [string]$Media = "samples/BeatTest.mp4",
+    [string]$SecondaryMedia = "samples/BeatTest.mp4",
     [ValidateRange(1, 10000)]
     [int]$Iterations = 30,
     [ValidateSet("eof", "stop", "pause-stop", "seek-stop", "reopen")]

@@ -397,7 +397,7 @@ if(BUILD_TESTING)
         ${CMAKE_COMMAND}
         "-DFFMPEG_EXECUTABLE=${MINIAV_FFMPEG_EXECUTABLE}"
         "-DOUTPUT_DIR=${MINIAV_GENERATED_MEDIA_DIR}"
-        "-DSOURCE_MEDIA=${CMAKE_CURRENT_SOURCE_DIR}/samples/Test96.mp4"
+        "-DSOURCE_MEDIA=${CMAKE_CURRENT_SOURCE_DIR}/samples/BeatTest.mp4"
         -P
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateTestMedia.cmake"
     )
@@ -462,7 +462,7 @@ if(BUILD_TESTING)
         integration_regression
         integration_regression_test
         integration
-        60
+        120
     )
     set_tests_properties(
         integration_regression
@@ -602,7 +602,7 @@ if(BUILD_TESTING)
         NAME r5_concurrency
         COMMAND
         r5_concurrency_test
-        "${CMAKE_CURRENT_SOURCE_DIR}/samples/Test96.mp4"
+        "${CMAKE_CURRENT_SOURCE_DIR}/samples/BeatTest.mp4"
         "${MINIAV_GENERATED_MEDIA_DIR}/audio-only.m4a"
         "${MINIAV_GENERATED_MEDIA_DIR}/corrupt-payload.mp4"
     )

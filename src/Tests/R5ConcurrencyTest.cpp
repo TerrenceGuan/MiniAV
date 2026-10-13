@@ -590,9 +590,19 @@ bool test_close_at_eof()
 
     AsyncPlayerController controller(make_factory(audio, video));
 
-    if(!controller.submit({PlayerCommandType::Open, g_media_a}))
+    if(!submit_and_wait(
+           controller,
+           {PlayerCommandType::Open, g_media_a},
+           kName))
     {
-        std::cerr << kName << ": Open rejected\n";
+        return false;
+    }
+
+    if(!submit_and_wait(
+           controller,
+           {PlayerCommandType::Seek, "", 38.0},
+           kName))
+    {
         return false;
     }
 

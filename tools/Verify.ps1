@@ -38,7 +38,7 @@ if(-not $SkipSmoke)
     try
     {
         & (Join-Path $buildPath "miniav_probe.exe") `
-            (Join-Path $repositoryRoot "samples/Test96.mp4")
+            (Join-Path $repositoryRoot "samples/BeatTest.mp4")
 
         if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

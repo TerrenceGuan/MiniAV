@@ -14,6 +14,9 @@ $secretPattern =
     '(?i)(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*["''][^"'']{8,}'
 $absolutePathPattern =
     '(?i)([A-Z]:\\Users\\[^\\\s]+|/home/[^/\s]+|/Users/[^/\s]+)'
+$largeFileLimits = @{
+    "samples/BeatTest.mp4" = 60MB
+}
 
 foreach($relativePath in $trackedFiles)
 {
@@ -31,9 +34,17 @@ foreach($relativePath in $trackedFiles)
 
     $file = Get-Item -LiteralPath $fullPath
 
-    if($file.Length -gt 20MB)
+    $sizeLimit = 20MB
+
+    if($largeFileLimits.ContainsKey($relativePath))
     {
-        $failures.Add("Tracked file exceeds 20 MiB: $relativePath")
+        $sizeLimit = $largeFileLimits[$relativePath]
+    }
+
+    if($file.Length -gt $sizeLimit)
+    {
+        $limitMiB = [int]($sizeLimit / 1MB)
+        $failures.Add("Tracked file exceeds $limitMiB MiB: $relativePath")
     }
 
     if($forbiddenNames -contains $file.Name)

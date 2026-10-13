@@ -10,7 +10,7 @@
 
 namespace
 {
-constexpr const char* kMediaPath = "samples/Test96.mp4";
+constexpr const char* kMediaPath = "samples/BeatTest.mp4";
 
 bool wait_for_state(
     AsyncPlayerController& controller,

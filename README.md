@@ -25,7 +25,7 @@ MiniAV 是一个用 C++17、FFmpeg API、SDL2 和 Dear ImGui 编写的 Windows
 3. 点击 **Browse** 选择媒体文件，再点击 **Open File**。
 
 ZIP 已包含 MiniAV、SDL2、LGPL-only FFmpeg 共享库、GCC 运行库、许可证材料
-和一个无隐私内容的 `sample.mp4`，目标机器不需要安装 MSYS2、编译器或 FFmpeg。
+和演示素材 `BeatTest.mp4`，目标机器不需要安装 MSYS2、编译器或 FFmpeg。
 
 支持 Windows 10/11 x64。程序未签名，Windows 首次运行时可能显示 SmartScreen 提示。
 

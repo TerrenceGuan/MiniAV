@@ -6,9 +6,10 @@
 /imgui.ini
 
 # Local media used for manual playback can be large and must not be added by
-# accident. Keep only the small, deterministic fixture used by the test suite.
+# accident. Keep only the reviewed project media used by the test suite and
+# portable demo.
 /samples/*
-!/samples/Test96.mp4
+!/samples/BeatTest.mp4
 !/samples/README.md
 
 # Generated files

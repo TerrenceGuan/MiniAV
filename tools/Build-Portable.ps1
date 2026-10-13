@@ -251,8 +251,8 @@ Copy-Item `
     -LiteralPath (Join-Path $repositoryRoot "THIRD_PARTY_NOTICES.md") `
     -Destination $packagePath
 Copy-Item `
-    -LiteralPath (Join-Path $repositoryRoot "samples\Test96.mp4") `
-    -Destination (Join-Path $packagePath "sample.mp4")
+    -LiteralPath (Join-Path $repositoryRoot "samples\BeatTest.mp4") `
+    -Destination (Join-Path $packagePath "BeatTest.mp4")
 Copy-Item `
     -LiteralPath (Join-Path $repositoryRoot "licenses") `
     -Destination $packagePath `
@@ -283,7 +283,7 @@ $env:Path = "$packagePath;$env:SystemRoot\System32;$env:SystemRoot"
 try
 {
     & (Join-Path $packagePath "MiniAV.exe") `
-        --diagnostic-media (Join-Path $packagePath "sample.mp4") `
+        --diagnostic-media (Join-Path $packagePath "BeatTest.mp4") `
         --diagnostic-cycles 1 `
         --diagnostic-play-ms 250 `
         --diagnostic-settle-ms 250

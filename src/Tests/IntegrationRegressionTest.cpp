@@ -9,7 +9,7 @@ namespace
 
 using namespace std::chrono_literals;
 
-constexpr const char* kTestMediaPath = "samples/Test96.mp4";
+constexpr const char* kTestMediaPath = "samples/BeatTest.mp4";
 
 bool prepare_pipeline(MediaPipeline& pipeline, const char* test_name)
 {
@@ -138,9 +138,9 @@ bool wait_for_seek_to_finish(
  * 回归基线：
  *
  * 不进行 pause / seek / stop，
- * 完整播放 Test96.mp4 到 EOF。
+ * 完整播放 BeatTest.mp4 到 EOF。
  *
- * 这是唯一故意完整播放约 10 秒的测试。
+ * 这是唯一故意从头完整播放约 40 秒的测试。
  */
 bool test_normal_playback_reaches_eof()
 {
@@ -184,8 +184,8 @@ bool test_normal_playback_reaches_eof()
 /*
  * Seek 后继续播放到 EOF。
  *
- * Test96.mp4 约 10.07 秒，
- * seek 到 8 秒可以减少测试运行时间。
+ * BeatTest.mp4 约 40.05 秒，
+ * seek 到 38 秒可以减少测试运行时间。
  */
 bool test_seek_then_reaches_eof()
 {
@@ -213,7 +213,7 @@ bool test_seek_then_reaches_eof()
      */
     std::this_thread::sleep_for(100ms);
 
-    if(!pipeline.seek(8.0))
+    if(!pipeline.seek(38.0))
     {
         std::cerr << kName << ": seek failed\n";
         pipeline.stop();
@@ -303,7 +303,7 @@ bool test_paused_seek_resume_reaches_eof()
         return false;
     }
 
-    if(!pipeline.seek(8.0))
+    if(!pipeline.seek(38.0))
     {
         std::cerr
             << kName
@@ -398,9 +398,9 @@ bool test_rapid_seek_then_reaches_eof()
 
     std::this_thread::sleep_for(100ms);
 
-    if(!pipeline.seek(3.0) ||
-       !pipeline.seek(6.0) ||
-       !pipeline.seek(8.0))
+    if(!pipeline.seek(33.0) ||
+       !pipeline.seek(36.0) ||
+       !pipeline.seek(38.0))
     {
         std::cerr
             << kName

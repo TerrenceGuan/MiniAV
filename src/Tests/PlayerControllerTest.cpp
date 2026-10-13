@@ -14,7 +14,7 @@
 
 namespace
 {
-constexpr const char* kMediaPath = "samples/Test96.mp4";
+constexpr const char* kMediaPath = "samples/BeatTest.mp4";
 
 
 class ControllerTestAudioOutput : public AudioOutput
@@ -455,6 +455,13 @@ bool test_natural_eof()
         return false;
     }
 
+    if(!controller.seek(38.0))
+    {
+        std::cerr << "Natural EOF: near-end seek failed\n";
+        controller.stop();
+        return false;
+    }
+
     const auto deadline =
         std::chrono::steady_clock::now() +
         std::chrono::seconds(15);
@@ -527,6 +534,13 @@ bool test_reopen_after_completed()
 
     if(!controller.open(kMediaPath))
     {
+        return false;
+    }
+
+    if(!controller.seek(38.0))
+    {
+        std::cerr << "Reopen: near-end seek failed\n";
+        controller.stop();
         return false;
     }
 

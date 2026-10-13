@@ -1,6 +1,6 @@
 param(
     [string]$BuildDir = "build-r5-release",
-    [string]$Media = "samples/Test96.mp4",
+    [string]$Media = "samples/BeatTest.mp4",
     [ValidateRange(0, 10000)]
     [int]$Cycles = 30,
     [ValidateRange(1, 3600000)]
