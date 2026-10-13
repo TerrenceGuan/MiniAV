@@ -1,104 +1,64 @@
 # MiniAV
 
-MiniAV 是一个使用 C++17、FFmpeg API 和 SDL2 实现的本地音视频播放器。程序直接调用
-FFmpeg 库完成解封装、解码和音频重采样，并通过 SDL2 输出音频和视频，不依赖
-`ffplay` 子进程执行播放。
+MiniAV 是一个用 C++17、FFmpeg API、SDL2 和 Dear ImGui 编写的 Windows
+桌面音视频播放器。它直接完成解封装、解码、音频重采样、音视频同步与渲染，
+不启动 `ffplay` 等外部播放器进程。
 
-## 项目状态
+![MiniAV 播放器界面](docs/images/miniav-player.png)
 
-已经实现：
+## 功能
 
+- 图形界面选择并打开本地媒体文件，支持中文、空格和 Unicode 路径；
+- 播放、暂停、恢复、停止和拖动进度条跳转；
+- 运行时音量调节；
+- 视频画面、播放状态、时长、分辨率、采样率和编码信息显示；
 - 音视频文件、纯音频文件和纯视频文件播放；
-- Demux、音频解码、视频解码、音频输出和视频渲染多线程管线；
-- Packet、Frame 和 PCM 有界队列，以及高低水位背压；
-- Audio Master Clock 和视频等待、渲染、丢帧策略；
-- Pause、Resume、Seek、Stop 和正常 EOF 排空；
-- Seek 后的 Decoder、Resampler、Clock、SDL Queue 重置与旧数据隔离；
-- 线程错误传播、退出原因汇总和 worker 回收；
-- 命令行退出码、自动化测试和诊断脚本。
+- Audio Master Clock、视频等待/渲染/丢帧策略；
+- 有界 Packet、Frame、PCM 队列与高低水位背压；
+- Seek 后解码器、重采样器、时钟、SDL 队列重置与旧数据隔离；
+- 异步 GUI 命令、错误传播、EOF 排空、线程退出与资源回收。
 
-功能限制：
+## 直接运行 Windows 便携版
 
-- SDL 窗口关闭事件尚未直接映射为播放管线的 Stop；
-- 命令行暂不提供交互式暂停、恢复和跳转控制；
-- 不支持网络流、直播、字幕、硬件解码和 WebRTC；
-- 队列字节数是媒体 payload 的估算值，不等同于进程实际内存占用。
+1. 下载 `MiniAV-0.1.0-windows-x64.zip` 并完整解压。
+2. 双击 `MiniAV.exe`。
+3. 点击 **Browse** 选择媒体文件，再点击 **Open File**。
 
-## 获取源码
+ZIP 已包含 MiniAV、SDL2、LGPL-only FFmpeg 共享库、GCC 运行库、许可证材料
+和一个无隐私内容的 `sample.mp4`，目标机器不需要安装 MSYS2、编译器或 FFmpeg。
 
-安装 Git 后，在终端执行：
+支持 Windows 10/11 x64。程序未签名，Windows 首次运行时可能显示 SmartScreen 提示。
 
-```bash
-git clone <repository-url> MiniAV
-cd MiniAV
-```
+## 从源码构建
 
-将 `<repository-url>` 替换为仓库的 HTTPS 或 SSH 地址。也可以下载源码压缩包并进入解压后的
-`MiniAV` 目录。
+### Windows 10/11 x64
 
-## Windows 部署
-
-推荐使用 64 位 MSYS2 UCRT64 工具链。
-
-### 1. 安装依赖
-
-安装 MSYS2 后打开 **MSYS2 UCRT64** 终端。先更新软件包数据库和基础组件：
+安装 MSYS2 后，在 **MSYS2 UCRT64** 终端执行：
 
 ```bash
 pacman -Syu
-```
-
-如果终端提示关闭窗口，请重新打开 UCRT64 终端并再次执行 `pacman -Syu`。随后安装构建和运行依赖：
-
-```bash
 pacman -S --needed \
   git \
+  make diffutils \
   mingw-w64-ucrt-x86_64-toolchain \
   mingw-w64-ucrt-x86_64-cmake \
   mingw-w64-ucrt-x86_64-ninja \
   mingw-w64-ucrt-x86_64-pkgconf \
+  mingw-w64-ucrt-x86_64-nasm \
   mingw-w64-ucrt-x86_64-ffmpeg \
   mingw-w64-ucrt-x86_64-SDL2
-```
 
-确认关键依赖能够被找到：
-
-```bash
-cmake --version
-pkg-config --modversion libavformat
-pkg-config --modversion sdl2
-ffmpeg -version
-```
-
-### 2. 配置和构建
-
-在 `MiniAV` 仓库根目录执行：
-
-```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-```
-
-生成的播放器为 `build/miniav_probe.exe`。
-
-### 3. 测试和运行
-
-```bash
 ctest --test-dir build --output-on-failure
-./build/miniav_probe.exe "samples/Test96.mp4"
+./build/MiniAV.exe
 ```
 
-建议直接在 UCRT64 终端运行，这样 FFmpeg 和 SDL2 的 DLL 已经位于 `PATH`。如果要从
-PowerShell 启动，需要先加入 UCRT64 运行库目录；MSYS2 安装在默认位置时可执行：
+源码可以通过 GitHub 页面右上角的 **Code** 按钮复制仓库地址后克隆，也可以下载
+Source code ZIP。开发构建使用 MSYS2 FFmpeg；公开便携包由下面的独立 LGPL 构建流程
+生成。
 
-```powershell
-$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
-./build/miniav_probe.exe "samples/Test96.mp4"
-```
-
-## Ubuntu / Debian 部署
-
-安装依赖：
+### Ubuntu / Debian
 
 ```bash
 sudo apt update
@@ -106,109 +66,103 @@ sudo apt install -y \
   git build-essential cmake ninja-build pkg-config ffmpeg \
   libavformat-dev libavcodec-dev libavutil-dev \
   libswscale-dev libswresample-dev libsdl2-dev
-```
 
-配置、构建、测试并运行：
-
-```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/miniav_probe "samples/Test96.mp4"
+./build/MiniAV
 ```
 
-Linux 构建需要可用的图形会话和音频设备才能进行真实播放。在无桌面的 CI 环境中，可以只执行
-构建和不依赖真实显示设备的测试。
+Linux 源码构建保留用于代码可移植性；R6 交付物是 Windows x64 便携包。
 
-## 命令行用法
+## 生成 Windows 便携包
+
+以下命令在仓库根目录的 PowerShell 中运行。第一步从 FFmpeg 官方站点下载固定版本
+源码，校验 SHA-256，并构建禁用 GPL/nonfree 的共享库：
+
+```powershell
+./tools/Build-LgplFfmpeg.ps1
+./tools/Build-Portable.ps1
+```
+
+输出为：
 
 ```text
-miniav_probe <media-file>
-miniav_probe -h
-miniav_probe --help
-miniav_probe --version
+artifacts/MiniAV-0.1.0-windows-x64/
+artifacts/MiniAV-0.1.0-windows-x64.zip
 ```
 
-示例：
-
-```bash
-./build/miniav_probe.exe "path/to/media-file.mp4"
-```
-
-文件路径包含空格时需要使用引号。相对路径按程序启动时的工作目录解析。
-
-### 退出码
-
-| 退出码 | 含义 |
-| ---: | --- |
-| `0` | 正常播放结束，或成功显示帮助、版本信息 |
-| `2` | 参数数量错误或未知选项 |
-| `3` | 输入路径不存在或无法检查 |
-| `4` | 媒体文件无法打开 |
-| `5` | Decoder 初始化失败 |
-| `6` | 播放管线启动失败 |
-| `7` | 播放过程中发生错误 |
+`Build-Portable.ps1` 会递归收集非系统 DLL、写入文件哈希、在隔离后的 `PATH`
+中完成一次 GUI 播放冒烟验证，再生成 ZIP。如果 FFmpeg 构建信息没有明确记录
+`CONFIG_GPL=0`、`CONFIG_NONFREE=0` 和 `CONFIG_VERSION3=0`，脚本会拒绝打包。
 
 ## 自动验证
 
-Windows PowerShell 可以使用仓库内的验证脚本完成配置、构建、测试和样本播放：
+开发环境中的完整验证：
 
 ```powershell
 ./tools/Verify.ps1 -Configuration Debug
 ./tools/Verify.ps1 -Configuration Release
 ```
 
-只执行构建和测试时添加 `-SkipSmoke`：
+测试覆盖队列契约与背压、播放器状态、控制器、音视频同步、Seek、单流与损坏媒体、
+GUI 视频帧交接、音量、并发关闭、错误恢复、正常 EOF、CLI 行为以及 Windows Unicode
+路径转换。GitHub Actions 在 Windows UCRT64 环境中自动配置、构建并运行 CTest。
+
+公开上传前的仓库检查：
 
 ```powershell
-./tools/Verify.ps1 -Configuration Release -SkipSmoke
+./tools/Check-Repository.ps1
 ```
 
-测试覆盖队列契约与背压、播放状态、时钟与同步、并发日志、单流媒体、损坏媒体、
-生命周期组合和命令行行为。
+完整上传步骤见 [GitHub 上传检查表](docs/GITHUB_UPLOAD_CHECKLIST.md)。
 
-## 常见问题
+## 架构
 
-### CMake 找不到 FFmpeg 或 SDL2
-
-在 Windows 上确认使用的是 **MSYS2 UCRT64** 终端，而不是 MSYS 或 MINGW64 终端，并检查：
-
-```bash
-which cmake
-which pkg-config
-pkg-config --libs libavformat sdl2
+```mermaid
+flowchart LR
+    GUI[Dear ImGui GUI] --> Controller[AsyncPlayerController]
+    Controller --> Pipeline[MediaPipeline]
+    Pipeline --> Demux[FFmpeg Demux]
+    Demux --> APQ[Audio Packet Queue]
+    Demux --> VPQ[Video Packet Queue]
+    APQ --> ADec[Audio Decode + Resample]
+    VPQ --> VDec[Video Decode]
+    ADec --> PCM[Bounded PCM Queue]
+    PCM --> SDL[SDL2 Audio]
+    SDL --> Clock[Audio Master Clock]
+    VDec --> Sync[Video Sync]
+    Clock --> Sync
+    Sync --> Mailbox[GUI Frame Mailbox]
+    Mailbox --> Render[SDL Renderer]
 ```
 
-这些命令应解析到 UCRT64 环境中的程序和库。
+主要目录：
 
-### Windows 提示缺少 DLL
+| 路径 | 内容 |
+| --- | --- |
+| `src/App/` | GUI 与 CLI 入口 |
+| `src/Player/` | 同步/异步控制器与状态快照 |
+| `src/Pipeline/` | 播放会话、worker、控制与诊断 |
+| `src/Decoder/` | 音视频解码与音频重采样 |
+| `src/Queue/` | 有界队列、背压和指标 |
+| `src/Clock/`, `src/Sync/` | 主时钟与视频同步策略 |
+| `src/Audio/`, `src/Video/` | SDL 音频、视频输出和 GUI 帧交接 |
+| `src/Tests/` | 单元、集成、并发与回归测试 |
+| `tools/` | 验证、诊断、发布构建和隐私扫描脚本 |
 
-在 UCRT64 终端运行播放器，或者把 `C:\msys64\ucrt64\bin` 加入启动进程的 `PATH`。
+## 当前限制
 
-### CTest 找不到 ffmpeg
+- 只播放本地文件，不支持网络流、直播或 WebRTC；
+- 不渲染字幕，也不提供音轨/字幕轨选择；
+- 使用软件解码，没有硬件解码；
+- 没有播放列表、倍速、全屏快捷键和拖放打开；
+- Windows 便携包尚未进行代码签名；
+- macOS 和 Linux 没有预构建发行包。
 
-测试会调用 `ffmpeg` 生成派生测试媒体。确认 `ffmpeg -version` 能在同一个终端中成功执行，
-然后重新运行 CMake 配置。
+## 许可证
 
-### 播放器没有画面或声音
-
-确认系统存在可用的显示和音频设备，并检查输入文件能否被 `ffmpeg -i <media-file>` 正常识别。
-
-## 目录结构
-
-```text
-.github/workflows/       Windows UCRT64 持续集成
-cmake/                   测试媒体生成与 CLI 检查脚本
-samples/                 验证样本
-src/App/                 命令行入口
-src/Audio/               音频输出
-src/Clock/               播放时钟
-src/Decoder/             音视频解码与音频重采样
-src/Media/               媒体读取与辅助函数
-src/Pipeline/            播放管线与线程协作
-src/Queue/               Packet、Frame 和 PCM 队列
-src/Sync/                视频同步策略
-src/Tests/               单元测试与集成测试
-src/Video/               视频输出
-tools/                   验证与诊断脚本
-```
+MiniAV 源码使用 [MIT License](LICENSE)。第三方组件及 Windows 便携包的具体
+许可证、版本、来源和构建方式见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+与 `licenses/`。发布用 FFmpeg 是 LGPL 2.1+ 共享库构建，不包含 GPL 或 nonfree
+组件。

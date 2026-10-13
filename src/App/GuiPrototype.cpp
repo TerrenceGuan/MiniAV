@@ -4,17 +4,20 @@
 
 #include "Player/AsyncPlayerController.h"
 #include "Audio/SdlAudioOutput.h"
+#include "Common/WindowsUtf8.h"
 #include "Pipeline/MediaPipeline.h"
 #include "Video/GuiVideoOutput.h"
 
 #include <libavutil/pixfmt.h>
 #include <atomic>
+#include <array>
 #include <cmath>
 
 #include <SDL2/SDL.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #endif
 
 #include <SDL2/SDL_syswm.h>
@@ -29,6 +32,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <vector>
 
 
 
@@ -38,20 +42,20 @@ static bool select_media_file(
     HWND owner,
     std::string& selected_path)
 {
-    char path[MAX_PATH] = {};
+    std::array<wchar_t, 32768> path{};
 
-    OPENFILENAMEA dialog{};
+    OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = owner;
-    dialog.lpstrFile = path;
-    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrFile = path.data();
+    dialog.nMaxFile = static_cast<DWORD>(path.size());
 
     dialog.lpstrFilter =
-        "Media Files\0"
-        "*.mp4;*.mkv;*.mov;*.avi;*.flv;*.webm;"
-        "*.mp3;*.aac;*.m4a;*.wav;*.flac\0"
-        "All Files\0"
-        "*.*\0";
+        L"Media Files\0"
+        L"*.mp4;*.mkv;*.mov;*.avi;*.flv;*.webm;"
+        L"*.mp3;*.aac;*.m4a;*.wav;*.flac\0"
+        L"All Files\0"
+        L"*.*\0";
 
     dialog.nFilterIndex = 1;
 
@@ -61,12 +65,19 @@ static bool select_media_file(
         OFN_NOCHANGEDIR |
         OFN_EXPLORER;
 
-    if(!GetOpenFileNameA(&dialog))
+    if(!GetOpenFileNameW(&dialog))
     {
         return false;
     }
 
-    selected_path = path;
+    const auto utf8_path = miniav::wide_to_utf8(path.data());
+
+    if(!utf8_path.has_value())
+    {
+        return false;
+    }
+
+    selected_path = *utf8_path;
     return true;
 }
 
@@ -248,6 +259,45 @@ enum class GuiDiagnosticPhase
 
 int main(int argc, char* argv[])
 {
+#ifdef _WIN32
+    std::vector<std::string> utf8_arguments;
+    std::vector<char*> utf8_argv;
+    int wide_argc = 0;
+    LPWSTR* wide_argv = CommandLineToArgvW(GetCommandLineW(), &wide_argc);
+
+    if(wide_argv == nullptr)
+    {
+        std::cerr << "Failed to read the Unicode command line\n";
+        return 2;
+    }
+
+    utf8_arguments.reserve(static_cast<std::size_t>(wide_argc));
+
+    for(int index = 0; index < wide_argc; ++index)
+    {
+        const auto argument = miniav::wide_to_utf8(wide_argv[index]);
+
+        if(!argument.has_value())
+        {
+            LocalFree(wide_argv);
+            std::cerr << "Failed to convert a command line argument to UTF-8\n";
+            return 2;
+        }
+
+        utf8_arguments.push_back(*argument);
+    }
+
+    LocalFree(wide_argv);
+    utf8_argv.reserve(utf8_arguments.size());
+
+    for(std::string& argument : utf8_arguments)
+    {
+        utf8_argv.push_back(argument.data());
+    }
+
+    argc = static_cast<int>(utf8_argv.size());
+    argv = utf8_argv.data();
+#endif
 
     GuiDiagnosticsConfig diagnostics;
     std::string diagnostics_error;
@@ -282,7 +332,7 @@ int main(int argc, char* argv[])
 #endif
 
     SDL_Window* window = SDL_CreateWindow(
-        "MiniAV GUI Prototype",
+        "MiniAV",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         1366,
@@ -329,6 +379,7 @@ int main(int argc, char* argv[])
     IMGUI_CHECKVERSION();
 
     ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
 
     ImGui::StyleColorsDark();
 

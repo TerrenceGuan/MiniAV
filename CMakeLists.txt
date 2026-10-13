@@ -163,6 +163,7 @@ set(
     src/Audio/DummyAudioOutput.cpp
     src/Audio/SdlAudioOutput.cpp
     src/Common/Logger.cpp
+    src/Common/WindowsUtf8.cpp
     src/Clock/PlaybackClock.cpp
     src/Decoder/AudioDecoder.cpp
     src/Decoder/AudioResampler.cpp
@@ -229,6 +230,12 @@ add_executable(
     src/App/GuiPrototype.cpp
 )
 
+set_target_properties(
+    miniav_gui_prototype
+    PROPERTIES
+    OUTPUT_NAME MiniAV
+)
+
 target_link_libraries(
     miniav_gui_prototype
     PRIVATE
@@ -239,7 +246,7 @@ target_link_libraries(
 if(WIN32)
     target_link_libraries(
         miniav_gui_prototype
-        PRIVATE comdlg32
+        PRIVATE comdlg32 shell32
     )
 endif()
 
@@ -556,6 +563,25 @@ if(BUILD_TESTING)
     miniav_register_test(
         pcm_gain
         pcm_gain_test
+        unit
+        10
+    )
+
+    add_executable(
+        windows_utf8_test
+        src/Tests/WindowsUtf8Test.cpp
+    )
+
+    target_link_libraries(
+        windows_utf8_test
+        PRIVATE miniav_core
+    )
+
+    miniav_enable_warnings(windows_utf8_test)
+
+    miniav_register_test(
+        windows_utf8
+        windows_utf8_test
         unit
         10
     )

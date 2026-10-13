@@ -3,11 +3,13 @@
 /build-*/
 /artifacts/
 /Testing/
+/imgui.ini
 
 # Local media used for manual playback can be large and must not be added by
 # accident. Keep only the small, deterministic fixture used by the test suite.
 /samples/*
 !/samples/Test96.mp4
+!/samples/README.md
 
 # Generated files
 /.cache/
