@@ -19,19 +19,17 @@ public:
 
     bool write(const AudioBuffer& buffer) override;
 
-    double clock_seconds() const override;
+    AudioClockSnapshot clock_snapshot() const override;
 
     void request_stop() override;
 
     void close(AudioCloseMode mode) override;
 
-    bool clock_started() const override;
-
     void pause() override;
 
     void resume() override;
 
-    void reset_for_seek() override;
+    void reset_for_seek(std::uint64_t generation) override;
 
     bool set_volume(double volume) override;
     void set_muted(bool muted) override;
@@ -68,6 +66,9 @@ private:
 
     //设备关闭以后保留下来的最终 clock
     double frozen_clock_seconds_ = 0.0;
+
+    std::uint64_t clock_generation_ = 0;
+    bool paused_ = false;
 
     static constexpr Uint32 kMaxQueuedDurationMs = 200;
 

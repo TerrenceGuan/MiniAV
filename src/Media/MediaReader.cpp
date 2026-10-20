@@ -5,18 +5,8 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
-#include <unistd.h>
-#include <limits.h>
 #include <cstdint>
 #include <cmath>
-
-
-MediaReader::MediaReader()
-{
-
-}
-
-MediaReader::~MediaReader() = default;
 
 bool MediaReader::open(const std::string& path)
 {
@@ -81,47 +71,6 @@ bool MediaReader::open(const std::string& path)
     return true;
 }
 
-void MediaReader::read_packets(int count)
-{
-    AVPacket packet;
-
-    int packet_count = 0;
-
-    while( av_read_frame(format_context_.get(), &packet ) >= 0)
-    {
-        AVStream* stream = format_context_ ->streams[packet.stream_index];
-
-        AVCodecParameters* codec_parameters = stream->codecpar;
-
-        PacketInfo info{};
-
-        info.stream_index = packet.stream_index;
-
-        info.size = packet.size;
-
-        info.pts = packet.pts;
-
-        info.dts = packet.dts;
-
-        info.pts_time = timestamp_to_seconds(packet.pts,stream->time_base);
-
-        info.dts_time = timestamp_to_seconds(packet.dts, stream->time_base);
-
-        info.type = get_media_type_name(codec_parameters->codec_type);
-
-        info.codec = avcodec_get_name(codec_parameters->codec_id);
-
-        print_packet_info(info);
-
-        av_packet_unref(&packet);
-
-        packet_count++;
-
-        if(packet_count>=count)
-            break;
-    }
-}
-
 int MediaReader::get_video_stream_index() const
 {
     return video_stream_index_;
@@ -174,34 +123,6 @@ AVCodecParameters* MediaReader::get_audio_codec_parameters()
 }
 
 
-DemuxResult MediaReader::process_packets()
-{
-    while(true)
-    {
-        const PacketReadResult result = read_one_packet();
-
-        switch(result)
-        {
-        case PacketReadResult::Packet:
-            continue;
-
-        case PacketReadResult::Eof:
-            return DemuxResult::Eof;
-
-        case PacketReadResult::Stopped:
-            return DemuxResult::Stopped;
-
-        case PacketReadResult::Error:
-            return DemuxResult::Error;
-        }
-    }
-}
-
-void MediaReader::set_packet_sink(PacketSink* sink)
-{
-    packet_sink_ = sink;
-}
-
 void MediaReader::request_stop()
 {
     stop_requested_ = true;
@@ -212,17 +133,10 @@ void MediaReader::reset_stop()
     stop_requested_ = false;
 }
 
-void MediaReader::print_packet_info(const PacketInfo& info)
+PacketReadResult MediaReader::read_one_packet(AVPacketPtr& packet)
 {
-    std::cout << "Packet stream index:"<< info.stream_index<< std::endl;
-}
+    packet.reset();
 
-void MediaReader::print_stream_info()
-{
-}
-
-PacketReadResult MediaReader::read_one_packet()
-{
     if(stop_requested_)
     {
         return PacketReadResult::Stopped;
@@ -234,7 +148,7 @@ PacketReadResult MediaReader::read_one_packet()
         return PacketReadResult::Error;
     }
 
-    auto packet = make_packet();
+    packet = make_packet();
 
     if(!packet)
     {
@@ -258,30 +172,6 @@ PacketReadResult MediaReader::read_one_packet()
     if(stop_requested_)
     {
         return PacketReadResult::Stopped;
-    }
-
-    if(packet_sink_)
-    {
-        auto copy = make_packet();
-
-        if(!copy)
-        {
-            LOG_ERROR("av_packet_alloc copy failed");
-            return PacketReadResult::Error;
-        }
-
-        const int ref_result = av_packet_ref(copy.get(), packet.get());
-
-        if(ref_result < 0)
-        {
-            LOG_ERROR(
-                "av_packet_ref failed: " +
-                ffmpeg_error(ref_result));
-
-            return PacketReadResult::Error;
-        }
-
-        packet_sink_->on_packet(std::move(copy));
     }
 
     return PacketReadResult::Packet;

@@ -16,7 +16,7 @@ AsyncPlayerController::AsyncPlayerController()
 {
 }
 
-AsyncPlayerController::AsyncPlayerController(PlayerController::PipelineFactory factory)
+AsyncPlayerController::AsyncPlayerController(PipelineFactory factory)
     : pipeline_factory_(std::move(factory)),
       worker_(&AsyncPlayerController::worker_loop, this)
 {
@@ -35,13 +35,13 @@ AsyncPlayerController::~AsyncPlayerController()
 bool AsyncPlayerController::submit(PlayerCommand command)
 {
     if(command.type == PlayerCommandType::Seek &&
-       (!std::isfinite(command.seconds) || command.seconds < 0.0))
+        (!std::isfinite(command.seconds) || command.seconds < 0.0))
     {
         return false;
     }
 
     if(command.type == PlayerCommandType::SetVolume &&
-    (!std::isfinite(command.volume) || command.volume < 0.0 || command.volume > 1.0))
+        (!std::isfinite(command.volume) || command.volume < 0.0 || command.volume > 1.0))
     {
         return false;
     }
@@ -111,12 +111,6 @@ bool AsyncPlayerController::submit(PlayerCommand command)
     return true;
 }
 
-PlayerSnapshot AsyncPlayerController::snapshot() const
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    return latest_snapshot_;
-}
-
 AsyncPlayerStatus AsyncPlayerController::status() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -126,16 +120,9 @@ AsyncPlayerStatus AsyncPlayerController::status() const
     result.player = latest_snapshot_;
     result.command = latest_command_;
     result.pending_commands = commands_.size();
-    result.close_requested = close_requested_;
     result.closed = closed_;
 
     return result;
-}
-
-std::size_t AsyncPlayerController::pending_command_count() const
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    return commands_.size();
 }
 
 void AsyncPlayerController::request_close()
@@ -161,155 +148,277 @@ void AsyncPlayerController::request_close()
     cv_.notify_one();
 }
 
-bool AsyncPlayerController::closed() const
+void AsyncPlayerController::publish_current_snapshot()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return closed_;
-}
-
-void AsyncPlayerController::publish_snapshot(const PlayerSnapshot& snapshot)
-{
+    const PlayerSnapshot snapshot = make_player_snapshot();
     std::lock_guard<std::mutex> lock(mutex_);
     latest_snapshot_ = snapshot;
+}
+
+PlayerSnapshot AsyncPlayerController::make_player_snapshot() const
+{
+    PlayerSnapshot result;
+    result.volume = volume_;
+    result.muted = muted_;
+
+    if(!pipeline_)
+    {
+        if(!last_error_.empty())
+        {
+            result.state = PlayerState::Error;
+            result.error_message = last_error_;
+        }
+
+        return result;
+    }
+
+    result.media_info = pipeline_->media_info();
+    result.state = pipeline_->state();
+    result.position_seconds = pipeline_->position_seconds();
+    result.duration_seconds = pipeline_->duration_seconds();
+
+    result.error_message = pipeline_->error_message();
+
+    if(!result.error_message.empty())
+    {
+        result.state = PlayerState::Error;
+    }
+    else if(!last_error_.empty())
+    {
+        result.error_message = last_error_;
+    }
+
+    return result;
+}
+
+bool AsyncPlayerController::stop_pipeline()
+{
+    if(!pipeline_)
+    {
+        return true;
+    }
+
+    const PlayerState state = pipeline_->state();
+
+    if(state == PlayerState::Playing ||
+       state == PlayerState::Paused ||
+       state == PlayerState::Seeking)
+    {
+        return pipeline_->stop();
+    }
+
+    if(state == PlayerState::Stopping || state == PlayerState::Error)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+bool AsyncPlayerController::open_pipeline(const std::string& filename)
+{
+    if(filename.empty())
+    {
+        last_error_ = "Media path is empty";
+        return false;
+    }
+
+    if(pipeline_)
+    {
+        stop_pipeline();
+        pipeline_.reset();
+    }
+
+    if(!pipeline_factory_)
+    {
+        last_error_ = "Pipeline factory is not configured";
+        return false;
+    }
+
+    auto next = pipeline_factory_();
+
+    if(!next)
+    {
+        last_error_ = "Pipeline factory returned null";
+        return false;
+    }
+
+    if(!next->set_volume(volume_))
+    {
+        last_error_ = "Failed to apply saved volume";
+        return false;
+    }
+
+    next->set_muted(muted_);
+
+    if(!next->start(filename))
+    {
+        last_error_ = next->error_message();
+
+        if(last_error_.empty())
+        {
+            last_error_ = "Failed to start playback: " + filename;
+        }
+
+        return false;
+    }
+
+    pipeline_ = std::move(next);
+    last_error_.clear();
+    return true;
+}
+
+bool AsyncPlayerController::execute_command(const PlayerCommand& command)
+{
+    switch(command.type)
+    {
+    case PlayerCommandType::Open:
+        return open_pipeline(command.filename);
+
+    case PlayerCommandType::Pause:
+        return pipeline_ && pipeline_->pause();
+
+    case PlayerCommandType::Resume:
+        return pipeline_ && pipeline_->resume();
+
+    case PlayerCommandType::Seek:
+        return pipeline_ && pipeline_->seek(command.seconds);
+
+    case PlayerCommandType::Stop:
+        return stop_pipeline();
+
+    case PlayerCommandType::SetVolume:
+        if(pipeline_ && !pipeline_->set_volume(command.volume))
+        {
+            return false;
+        }
+
+        volume_ = command.volume;
+        return true;
+
+    case PlayerCommandType::SetMuted:
+        if(pipeline_)
+        {
+            pipeline_->set_muted(command.muted);
+        }
+
+        muted_ = command.muted;
+        return true;
+    }
+
+    return false;
+}
+
+void AsyncPlayerController::finalize_pipeline_if_ready()
+{
+    if(pipeline_ && pipeline_->ready_to_finalize())
+    {
+        pipeline_->wait();
+    }
 }
 
 void AsyncPlayerController::worker_loop()
 {
     using namespace std::chrono_literals;
+    while(true)
     {
-        PlayerController controller(pipeline_factory_);
+        QueuedCommand item;
+        bool has_command = false;
 
-        while(true)
         {
-            QueuedCommand item;
-            bool has_command = false;
+            std::unique_lock<std::mutex> lock(mutex_);
 
+            cv_.wait_for(lock, 33ms, [this]()
             {
-                std::unique_lock<std::mutex> lock(mutex_);
+                return close_requested_ || !commands_.empty();
+            });
 
-                cv_.wait_for(lock, 33ms, [this]()
-                {
-                    return close_requested_ || !commands_.empty();
-                });
-
-                if(close_requested_)
-                {
-                    break;
-                }
-
-                if(!commands_.empty())
-                {
-                    item = std::move(commands_.front());
-                    commands_.pop_front();
-                    has_command = true;
-
-                    if(latest_command_.id == item.id)
-                    {
-                        latest_command_.phase = CommandPhase::Executing;
-                    }
-                }
+            if(close_requested_)
+            {
+                break;
             }
 
-            if(!has_command)
+            if(!commands_.empty())
             {
-                publish_snapshot(controller.snapshot());
-                continue;
-            }
+                item = std::move(commands_.front());
+                commands_.pop_front();
+                has_command = true;
 
-            bool success = false;
-            std::string exception_error;
-
-            // 执行命令时不持有 AsyncPlayerController 的锁。
-            try
-            {
-                switch(item.command.type)
-                {
-                case PlayerCommandType::Open:
-                    success = controller.open(item.command.filename);
-                    break;
-
-                case PlayerCommandType::Pause:
-                    success = controller.pause();
-                    break;
-
-                case PlayerCommandType::Resume:
-                    success = controller.resume();
-                    break;
-
-                case PlayerCommandType::Seek:
-                    success = controller.seek(
-                        item.command.seconds);
-                    break;
-
-                case PlayerCommandType::Stop:
-                    success = controller.stop();
-                    break;
-                
-
-                case PlayerCommandType::SetVolume:
-                    success = controller.set_volume(item.command.volume);
-                    break;
-
-                case PlayerCommandType::SetMuted:
-                    controller.set_muted(item.command.muted);
-                    success = true;
-                    break;
-                }
-            }
-            catch(const std::exception& e)
-            {
-                exception_error = e.what();
-                request_close();
-            }
-            catch(...)
-            {
-                exception_error = "Unknown controller exception";
-                request_close();
-            }
-
-            const PlayerSnapshot player = controller.snapshot();
-
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-
-                latest_snapshot_ = player;
-
-                // 只更新最近一次提交的命令状态。
-                // 旧命令不能覆盖较新命令的状态。
                 if(latest_command_.id == item.id)
                 {
-                    latest_command_.phase = success ? CommandPhase::Succeeded : CommandPhase::Failed;
-
-                    if(!success)
-                    {
-                        if(!exception_error.empty())
-                        {
-                            latest_command_.error_message = exception_error;
-                        }
-                        else if(!player.error_message.empty())
-                        {
-                            latest_command_.error_message = player.error_message;
-                        }
-                        else
-                        {
-                            latest_command_.error_message = "Command execution failed";
-                        }
-                    }
-                    else
-                    {
-                        latest_command_.error_message.clear();
-                    }
+                    latest_command_.phase = CommandPhase::Executing;
                 }
             }
         }
 
-        // Close 之后执行有序回收。
-        controller.stop();
-        publish_snapshot(controller.snapshot());
+        if(!has_command)
+        {
+            finalize_pipeline_if_ready();
+            publish_current_snapshot();
+            continue;
+        }
 
-        // 离开作用域时，PlayerController 析构。
-        // 析构过程回收内部 wait_thread 和播放会话。
+        bool success = false;
+        std::string exception_error;
+
+        // Execute commands without holding the public status mutex.
+        try
+        {
+            success = execute_command(item.command);
+        }
+        catch(const std::exception& e)
+        {
+            exception_error = e.what();
+            request_close();
+        }
+        catch(...)
+        {
+            exception_error = "Unknown controller exception";
+            request_close();
+        }
+
+        finalize_pipeline_if_ready();
+        const PlayerSnapshot player = make_player_snapshot();
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            latest_snapshot_ = player;
+
+            // An older command cannot overwrite the status of a newer one.
+            if(latest_command_.id == item.id)
+            {
+                latest_command_.phase =
+                    success ? CommandPhase::Succeeded : CommandPhase::Failed;
+
+                if(!success)
+                {
+                    if(!exception_error.empty())
+                    {
+                        latest_command_.error_message = exception_error;
+                    }
+                    else if(!player.error_message.empty())
+                    {
+                        latest_command_.error_message = player.error_message;
+                    }
+                    else
+                    {
+                        latest_command_.error_message = "Command execution failed";
+                    }
+                }
+                else
+                {
+                    latest_command_.error_message.clear();
+                }
+            }
+        }
     }
+
+    // Close performs ordered reclamation on the same worker that owns the
+    // session. Preserve an Error snapshot if shutdown follows a pipeline
+    // failure.
+    stop_pipeline();
+    publish_current_snapshot();
+    pipeline_.reset();
 
     {
         std::lock_guard<std::mutex> lock(mutex_);

@@ -1,4 +1,5 @@
 #include "Clock/PlaybackClock.h"
+#include "Tests/Support/TestRunner.h"
 
 #include <chrono>
 #include <cmath>
@@ -135,32 +136,13 @@ bool test_invalidate()
 
 int main()
 {
-    if(!test_start_advances())
-    {
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"start advances", test_start_advances},
+        {"pause freezes", test_pause_freezes},
+        {"resume continues", test_resume_continues},
+        {"reset changes media time", test_reset_changes_media_time},
+        {"invalidate", test_invalidate}
+    };
 
-    if(!test_pause_freezes())
-    {
-        return 1;
-    }
-
-    if(!test_resume_continues())
-    {
-        return 1;
-    }
-
-    if(!test_reset_changes_media_time())
-    {
-        return 1;
-    }
-
-    if(!test_invalidate())
-    {
-        return 1;
-    }
-
-    std::cout << "PlaybackClock tests passed\n";
-
-    return 0;
+    return miniav::test::run_test_cases("PlaybackClock", tests);
 }

@@ -2,6 +2,7 @@
 
 #include "Audio/PcmGain.h"
 #include "Audio/SdlAudioOutput.h"
+#include "Tests/Support/TestRunner.h"
 
 #include <cmath>
 #include <cstdint>
@@ -218,14 +219,11 @@ bool test_volume_and_mute()
 
 int main()
 {
-    if(!test_pcm_values() ||
-       !test_invalid_inputs() ||
-       !test_volume_and_mute())
-    {
-        std::cerr << "PCM gain tests FAILED\n";
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"PCM sample scaling", test_pcm_values},
+        {"invalid PCM gain inputs", test_invalid_inputs},
+        {"volume and mute", test_volume_and_mute}
+    };
 
-    std::cout << "PCM gain tests PASSED\n";
-    return 0;
+    return miniav::test::run_test_cases("PCM gain", tests);
 }

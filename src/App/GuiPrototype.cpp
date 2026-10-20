@@ -493,14 +493,12 @@ int main(int argc, char* argv[])
     int diagnostic_completed_cycles = 0;
     int diagnostic_exit_code = 0;
     std::size_t diagnostic_volume_updates = 0;
-    bool diagnostic_idle_completed =
-        diagnostics.idle_duration.count() == 0;
+    bool diagnostic_idle_completed = diagnostics.idle_duration.count() == 0;
     bool diagnostic_settle_completed =
         diagnostics.cycles == 0 ||
         diagnostics.settle_duration.count() == 0;
 
-    const auto diagnostic_started_at =
-        std::chrono::steady_clock::now();
+    const auto diagnostic_started_at = std::chrono::steady_clock::now();
     auto diagnostic_play_started_at = diagnostic_started_at;
     auto diagnostic_last_volume_update = diagnostic_started_at;
     auto diagnostic_deadline = diagnostic_started_at;
@@ -984,9 +982,12 @@ int main(int argc, char* argv[])
             player.position_seconds
         );
 
-        if(player.duration_known)
+        const bool duration_known = player.duration_seconds.has_value();
+        const double duration_seconds = player.duration_seconds.value_or(0.0);
+
+        if(duration_known)
         {
-            ImGui::Text("Duration: %.2f s",player.duration_seconds);
+            ImGui::Text("Duration: %.2f s", duration_seconds);
         }
         else
         {
@@ -998,7 +999,7 @@ int main(int argc, char* argv[])
 
         if(ImGui::CollapsingHeader("Media Information",ImGuiTreeNodeFlags_DefaultOpen))
         {
-            if(!player.media_info_valid)
+            if(!player.media_info.has_video && !player.media_info.has_audio)
             {
                 ImGui::TextDisabled("No media information available");
             }
@@ -1057,8 +1058,8 @@ int main(int argc, char* argv[])
 
         const bool can_seek =
             (is_playing || is_paused) &&
-            player.duration_known &&
-            player.duration_seconds > 0.0;
+            duration_known &&
+            duration_seconds > 0.0;
 
         ImGui::BeginDisabled(!can_seek);
 
@@ -1068,15 +1069,15 @@ int main(int argc, char* argv[])
                 std::clamp(
                     player.position_seconds,
                     0.0,
-                    player.duration_known
-                        ? player.duration_seconds
+                    duration_known
+                        ? duration_seconds
                         : 0.0
                 )
             );
         }
 
         const float seek_max = static_cast<float>(
-            std::max(1.0, player.duration_seconds)
+            std::max(1.0, duration_seconds)
         );
 
         ImGui::SliderFloat(

@@ -45,7 +45,7 @@ PacketDispatcher::~PacketDispatcher()
     }
 }
 
-void PacketDispatcher::on_packet(AVPacketPtr packet)
+void PacketDispatcher::dispatch(AVPacketPtr packet)
 {
     if(!packet)
     {

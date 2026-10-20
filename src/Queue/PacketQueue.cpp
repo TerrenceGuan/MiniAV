@@ -1,18 +1,42 @@
 #include "Queue/PacketQueue.h"
 
-#include <algorithm>
+#include <utility>
+
+namespace
+{
+BoundedQueueLimits make_limits(
+    std::size_t max_items,
+    std::size_t high_watermark_bytes,
+    std::size_t low_watermark_bytes)
+{
+    BoundedQueueLimits limits;
+    limits.max_items = max_items;
+    limits.high_watermark_bytes = high_watermark_bytes;
+    limits.low_watermark_bytes = low_watermark_bytes;
+
+    // Packet admission is coordinated across both streams by
+    // PacketDispatcher. The shared queue still owns storage and metrics, but
+    // it must not block an individual packet producer.
+    limits.block_producer = false;
+    return limits;
+}
+}
 
 PacketQueue::PacketQueue(
     std::size_t max_items,
     std::size_t high_watermark_bytes,
     std::size_t low_watermark_bytes)
-    : max_items_(max_items),
-      item_low_watermark_(max_items / 2),
-      high_watermark_bytes_(high_watermark_bytes),
-      low_watermark_bytes_(
-          std::min(
-              low_watermark_bytes,
-              high_watermark_bytes))
+    : queue_(
+          make_limits(
+              max_items,
+              high_watermark_bytes,
+              low_watermark_bytes),
+          [](const PacketQueueItem& item)
+          {
+              QueueItemMeasurement measurement;
+              measurement.bytes = packet_size_bytes(item.packet.get());
+              return measurement;
+          })
 {
 }
 
@@ -26,23 +50,11 @@ std::size_t PacketQueue::packet_size_bytes(const AVPacket* packet)
     return static_cast<std::size_t>(packet->size);
 }
 
-QueuePushResult PacketQueue::push(AVPacketPtr packet,std::uint64_t generation)
+QueuePushResult PacketQueue::push(
+    AVPacketPtr packet,
+    std::uint64_t generation)
 {
     if(!packet)
-    {
-        return QueuePushResult::Cancelled;
-    }
-
-    const std::size_t packet_bytes = packet_size_bytes(packet.get());
-
-    std::unique_lock<std::mutex> lock(mutex_);
-
-    if(state_ == QueueState::Finished)
-    {
-        return QueuePushResult::Finished;
-    }
-
-    if(state_ == QueueState::Cancelled)
     {
         return QueuePushResult::Cancelled;
     }
@@ -50,227 +62,53 @@ QueuePushResult PacketQueue::push(AVPacketPtr packet,std::uint64_t generation)
     PacketQueueItem item;
     item.packet = std::move(packet);
     item.generation = generation;
-
-    queue_.push(std::move(item));
-
-    buffered_bytes_ += packet_bytes;
-
-    peak_items_ = std::max(peak_items_, queue_.size());
-    peak_buffered_bytes_ =
-        std::max(peak_buffered_bytes_, buffered_bytes_);
-
-    lock.unlock();
-
-    not_empty_.notify_one();
-
-    return QueuePushResult::Pushed;
+    return queue_.push(std::move(item));
 }
 
-QueuePopResult PacketQueue::pop(AVPacketPtr& packet,std::uint64_t& generation)
+QueuePopResult PacketQueue::pop(
+    AVPacketPtr& packet,
+    std::uint64_t& generation)
 {
     packet.reset();
     generation = 0;
 
-    std::unique_lock<std::mutex> lock(mutex_);
+    PacketQueueItem item;
+    const QueuePopResult result = queue_.pop(item);
 
-    not_empty_.wait(lock,[this]()
-        {
-            return !queue_.empty() || state_ != QueueState::Open;
-        });
-
-    if(state_ == QueueState::Cancelled)
+    if(result == QueuePopResult::Item)
     {
-        return QueuePopResult::Cancelled;
+        packet = std::move(item.packet);
+        generation = item.generation;
     }
 
-    if(queue_.empty())
-    {
-        return QueuePopResult::Drained;
-    }
-
-    PacketQueueItem item = std::move(queue_.front());
-
-    const std::size_t packet_bytes = packet_size_bytes(item.packet.get());
-
-    queue_.pop();
-
-    if(packet_bytes <= buffered_bytes_)
-    {
-        buffered_bytes_ -= packet_bytes;
-    }
-    else
-    {
-        buffered_bytes_ = 0;
-    }
-
-    packet = std::move(item.packet);
-    generation = item.generation;
-
-    lock.unlock();
-
-    notify_space_available();
-
-    return QueuePopResult::Item;
-}
-
-bool PacketQueue::empty()
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return queue_.empty();
-}
-
-void PacketQueue::finish()
-{
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        if(state_ != QueueState::Open)
-        {
-            return;
-        }
-
-        state_ = QueueState::Finished;
-    }
-
-    not_empty_.notify_all();
-
-    notify_space_available();
-}
-
-void PacketQueue::cancel()
-{
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        if(state_ == QueueState::Cancelled)
-        {
-            return;
-        }
-
-        state_ = QueueState::Cancelled;
-
-        while(!queue_.empty())
-        {
-            queue_.pop();
-        }
-
-        buffered_bytes_ = 0;
-    }
-
-    not_empty_.notify_all();
-
-    notify_space_available();
-}
-
-void PacketQueue::clear()
-{
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        while(!queue_.empty())
-        {
-            queue_.pop();
-        }
-
-        buffered_bytes_ = 0;
-    }
-
-    notify_space_available();
-}
-
-void PacketQueue::on_packet(AVPacketPtr packet)
-{
-    push(std::move(packet), 0);
-}
-
-std::size_t PacketQueue::size()
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return queue_.size();
-}
-
-std::size_t PacketQueue::buffered_bytes()
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return buffered_bytes_;
-}
-
-QueueMetrics PacketQueue::metrics() const
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    QueueMetrics result;
-    result.current_items = queue_.size();
-    result.current_bytes = buffered_bytes_;
-    result.peak_items = peak_items_;
-    result.peak_bytes = peak_buffered_bytes_;
     return result;
 }
 
+void PacketQueue::finish() { queue_.finish(); }
+void PacketQueue::cancel() { queue_.cancel(); }
+void PacketQueue::clear() { queue_.clear(); }
+bool PacketQueue::empty() { return queue_.empty(); }
+std::size_t PacketQueue::size() { return queue_.size(); }
+std::size_t PacketQueue::buffered_bytes() { return queue_.buffered_bytes(); }
+QueueMetrics PacketQueue::metrics() const { return queue_.metrics(); }
 bool PacketQueue::reached_item_soft_limit()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return queue_.size() >= max_items_;
+    return queue_.reached_item_limit();
 }
-
 bool PacketQueue::below_item_low_watermark()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return queue_.size() <= item_low_watermark_;
+    return queue_.below_item_low_watermark();
 }
-
 bool PacketQueue::reached_high_watermark()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return buffered_bytes_ >= high_watermark_bytes_;
+    return queue_.reached_high_watermark();
 }
-
 bool PacketQueue::below_low_watermark()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return buffered_bytes_ <= low_watermark_bytes_;
+    return queue_.below_low_watermark();
 }
-
-void PacketQueue::set_space_available_callback(std::function<void()> callback)
+void PacketQueue::set_space_available_callback(
+    std::function<void()> callback)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    space_available_callback_ = std::move(callback);
-}
-
-void PacketQueue::notify_space_available()
-{
-    std::function<void()> callback;
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        callback = space_available_callback_;
-    }
-
-    // 锁外执行 callback，避免 PacketQueue mutex 与
-    // PacketDispatcher backpressure mutex 形成锁嵌套。
-    if(callback)
-    {
-        callback();
-    }
-}
-
-QueuePushResult PacketQueue::push(AVPacketPtr packet)
-{
-    return push(std::move(packet), 0);
-}
-
-QueuePopResult PacketQueue::pop(AVPacketPtr& packet)
-{
-    std::uint64_t ignored_generation = 0;
-
-    return pop(packet, ignored_generation);
+    queue_.set_space_available_callback(std::move(callback));
 }

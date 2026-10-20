@@ -1,8 +1,8 @@
 #define SDL_MAIN_HANDLED
 #include "Audio/SdlAudioOutput.h"
 #include "Pipeline/MediaPipeline.h"
-#include "Player/PlayerController.h"
-#include "Video/VideoOutput.h"
+#include "Tests/AsyncControllerHarness.h"
+#include "Tests/Support/TestOutputs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,28 +16,6 @@
 #include <thread>
 
 namespace {
-
-class HeadlessVideoOutput final : public VideoOutput {
-  public:
-    bool open(int width, int height) override {
-        if (width <= 0 || height <= 0) {
-            return false;
-        }
-
-        ++open_count;
-        return true;
-    }
-
-    bool render(const AVFrame&) override {
-        ++render_count;
-        return true;
-    }
-
-    void close() override {}
-
-    std::size_t open_count = 0;
-    std::size_t render_count = 0;
-};
 
 struct DiagnosticTotals {
     int sessions = 0;
@@ -185,14 +163,14 @@ bool run_direct_session(const std::string& media_path,
                         int cycle,
                         int session,
                         DiagnosticTotals& totals) {
-    auto video_output = std::make_unique<HeadlessVideoOutput>();
-    HeadlessVideoOutput* const video_observer = video_output.get();
+    auto video_output = std::make_unique<miniav::test::TestVideoOutput>();
+    miniav::test::TestVideoOutput* const video_observer = video_output.get();
     MediaPipeline pipeline(std::make_unique<SdlAudioOutput>(), std::move(video_output));
 
     const auto session_start = std::chrono::steady_clock::now();
     double stop_seconds = 0.0;
 
-    if (!pipeline.open(media_path) || !pipeline.prepare_decoder() || !pipeline.start() ||
+    if (!pipeline.start(media_path) ||
         !finish_direct_scenario(pipeline, scenario, hold_duration, stop_seconds)) {
         std::cerr << "cycle " << cycle << " failed: " << pipeline.error_message() << '\n';
         return false;
@@ -219,7 +197,7 @@ bool run_direct_session(const std::string& media_path,
                  elapsed_seconds,
                  stop_seconds,
                  metrics,
-                 video_observer->render_count);
+                 video_observer->render_count());
     return true;
 }
 
@@ -233,10 +211,11 @@ bool run_reopen_cycles(const std::string& primary_media,
     for (int cycle = 1; cycle <= cycles; ++cycle) {
         {
             MediaPipeline* pipeline_observer = nullptr;
-            HeadlessVideoOutput* video_observer = nullptr;
+            miniav::test::TestVideoOutput* video_observer = nullptr;
 
-            PlayerController controller([&pipeline_observer, &video_observer]() {
-                auto video_output = std::make_unique<HeadlessVideoOutput>();
+            SynchronousControllerHarness controller([&pipeline_observer, &video_observer]() {
+                auto video_output =
+                    std::make_unique<miniav::test::TestVideoOutput>();
                 video_observer = video_output.get();
 
                 auto pipeline = std::make_unique<MediaPipeline>(
@@ -298,7 +277,7 @@ bool run_reopen_cycles(const std::string& primary_media,
                              elapsed_seconds,
                              stop_seconds,
                              metrics,
-                             video_observer->render_count);
+                             video_observer->render_count());
             }
         }
 

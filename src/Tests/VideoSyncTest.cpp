@@ -1,4 +1,5 @@
 #include "Sync/VideoSync.h"
+#include "Tests/Support/TestRunner.h"
 
 #include <cmath>
 #include <iostream>
@@ -217,17 +218,13 @@ bool test_consecutive_drop_limit()
 
 int main()
 {
-    if(!test_sync_decisions()  ||
-       !test_wait_duration() ||
-       !test_consecutive_drop_limit())
-    {
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"sync decisions", test_sync_decisions},
+        {"wait duration", test_wait_duration},
+        {"consecutive drop limit", test_consecutive_drop_limit}
+    };
 
-
-    std::cout << "VideoSync tests passed\n";
-
-    return 0;
+    return miniav::test::run_test_cases("VideoSync", tests);
 }
 
 //ctest --test-dir build-windows-ucrt64 -R "^video_sync$" --output-on-failure

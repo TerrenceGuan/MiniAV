@@ -103,6 +103,24 @@ void MediaPipeline::report_error(const std::string& source,const std::string& me
     request_cancel();
 }
 
+bool MediaPipeline::fail_start(const std::string& message)
+{
+    {
+        std::lock_guard<std::mutex> lock(exit_mutex_);
+        exit_reason_ = PipelineExitReason::Error;
+        error_message_ = "MediaPipeline: " + message;
+    }
+
+    LOG_ERROR(error_message());
+
+    if(!transition_state(PlayerState::Idle, PlayerState::Error))
+    {
+        LOG_ERROR("Failed to transition from Idle to Error");
+    }
+
+    return false;
+}
+
 void MediaPipeline::record_worker_exit(WorkerKind worker,WorkerExitReason reason)
 {
     std::lock_guard<std::mutex> lock(exit_mutex_);
@@ -247,4 +265,28 @@ void MediaPipeline::log_cache_metrics(const char* reason)
         "B, sumQueuePeaks=" +
         std::to_string(snapshot.sum_of_queue_peak_bytes) +
         "B");
+}
+
+bool MediaPipeline::ready_to_finalize() const
+{
+    const PlayerState current = state();
+
+    if(current != PlayerState::Playing &&
+       current != PlayerState::Paused &&
+       current != PlayerState::Seeking)
+    {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(exit_mutex_);
+
+    for(const auto& reason : worker_exit_reasons_)
+    {
+        if(!reason.has_value())
+        {
+            return false;
+        }
+    }
+
+    return true;
 }

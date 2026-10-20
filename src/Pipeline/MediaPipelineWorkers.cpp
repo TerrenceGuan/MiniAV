@@ -24,10 +24,12 @@ WorkerExitReason MediaPipeline::demux_worker()
             return WorkerExitReason::Error;
         }
 
-        const PacketReadResult result = reader_.read_one_packet();
+        AVPacketPtr packet;
+        const PacketReadResult result = reader_.read_one_packet(packet);
 
         if(result == PacketReadResult::Packet)
         {
+            dispatcher_.dispatch(std::move(packet));
             continue;
         }
 
@@ -620,22 +622,13 @@ WorkerExitReason MediaPipeline::audio_render_worker()
             continue;
         }
 
-        if(!generation_initialized)
+        const bool generation_changed =
+            !generation_initialized || buffer->generation != current_generation;
+
+        if(generation_changed)
         {
             current_generation = buffer->generation;
             generation_initialized = true;
-        }
-        else if(buffer->generation != current_generation)
-        {
-            current_generation = buffer->generation;
-
-            audio_output_->reset_for_seek();
-
-            audio_clock_.invalidate();
-
-            LOG_INFO(
-                "AudioRender switched to generation " +
-                std::to_string(current_generation));
         }
 
         if(!running_)
@@ -664,6 +657,15 @@ WorkerExitReason MediaPipeline::audio_render_worker()
             output_opened = true;
         }
 
+        if(generation_changed)
+        {
+            audio_output_->reset_for_seek(current_generation);
+
+            LOG_INFO(
+                "AudioRender switched to generation " +
+                std::to_string(current_generation));
+        }
+
         if(!audio_output_->write(*buffer))
         {
             if(running_)
@@ -678,16 +680,6 @@ WorkerExitReason MediaPipeline::audio_render_worker()
             }
 
             break;
-        }
-        const double device_clock_seconds = audio_output_->clock_seconds();
-
-        if(!audio_clock_.valid())
-        {
-            audio_clock_.start(device_clock_seconds);
-        }
-        else
-        {
-            audio_clock_.reset(device_clock_seconds);
         }
     }
 
@@ -782,14 +774,10 @@ WorkerExitReason MediaPipeline::video_render_worker()
         {
             current_generation = frame_generation;
             generation_initialized = true;
-
-            video_output_->set_generation(current_generation);
         }
         else if(frame_generation != current_generation)
         {
             current_generation = frame_generation;
-
-            video_output_->set_generation(current_generation);
 
             video_clock_.invalidate();
 
@@ -830,7 +818,9 @@ WorkerExitReason MediaPipeline::video_render_worker()
 
                 //----------test
 
-                const bool audio_valid = audio_clock_.valid();
+                const AudioClockSnapshot audio_clock = current_audio_clock();
+                const bool audio_valid = audio_clock.valid &&
+                                         audio_clock.generation == frame_generation;
 
                 LOG_INFO(
                     "Video generation first frame: generation=" +
@@ -839,7 +829,7 @@ WorkerExitReason MediaPipeline::video_render_worker()
                     ", audioClockValid=" + std::to_string(audio_valid) +
                     ", audioClock=" +
                     std::to_string(
-                        audio_valid ? audio_clock_.seconds() : 0.0
+                        audio_valid ? audio_clock.elapsed_seconds : 0.0
                     )
                 );
 
@@ -877,7 +867,10 @@ WorkerExitReason MediaPipeline::video_render_worker()
             last_video_clock_seconds = video_clock_seconds;
             last_video_clock_valid = true;
 
-            if(!skip_sync && audio_clock_.valid())
+            AudioClockSnapshot audio_clock = current_audio_clock();
+
+            if(!skip_sync && audio_clock.valid &&
+               audio_clock.generation == frame_generation)
             {
                 while(running_)
                 {
@@ -900,11 +893,17 @@ WorkerExitReason MediaPipeline::video_render_worker()
                         break;
                     }
 
-                    const double audio_clock_seconds = audio_clock_.seconds();
+                    audio_clock = current_audio_clock();
+
+                    if(!audio_clock.valid ||
+                       audio_clock.generation != frame_generation)
+                    {
+                        break;
+                    }
 
                     const VideoSyncDecision decision = decide_video_sync(
                         video_clock_seconds,
-                        audio_clock_seconds,
+                        audio_clock.elapsed_seconds,
                         0.030,
                         0.100);
 
@@ -1078,13 +1077,6 @@ WorkerExitReason MediaPipeline::video_render_worker()
             continue;
         }
 
-        // Seek 可能发生在视频帧等待期间。
-        // 等待结束后，必须再次确认 generation。
-        if(frame_generation != seek_generation_.load())
-        {
-            continue;
-        }
-
         if(!running_.load())
         {
             exit_reason = WorkerExitReason::Cancelled;
@@ -1097,7 +1089,22 @@ WorkerExitReason MediaPipeline::video_render_worker()
         */
         consecutive_drops = 0;
 
-        if(!video_output_->render(*frame, frame_generation))
+        bool rendered = false;
+
+        {
+            // Seek 切代和最终检查、呈现使用同一把锁。若 Seek 先完成，
+            // 旧帧会在锁内被拒绝；若呈现先完成，Seek 随后会清空旧画面。
+            std::lock_guard<std::mutex> lock(seek_mutex_);
+
+            if(frame_generation != seek_generation_.load())
+            {
+                continue;
+            }
+
+            rendered = video_output_->render(*frame);
+        }
+
+        if(!rendered)
         {
             report_error("VideoRender", "VideoOutput render failed");
 

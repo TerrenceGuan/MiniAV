@@ -1,15 +1,19 @@
 
 #pragma once
 
-#include "Player/PlayerController.h"
+#include "Player/PlayerSnapshot.h"
 
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+
+class MediaPipeline;
 
 enum class PlayerCommandType
 {
@@ -21,7 +25,7 @@ enum class PlayerCommandType
     SetVolume,
     SetMuted
 };
-
+// PlayerCommand 是提交给 AsyncPlayerController 的命令。
 struct PlayerCommand
 {
     PlayerCommandType type = PlayerCommandType::Stop;
@@ -32,7 +36,7 @@ struct PlayerCommand
     double volume = 1.0;
     bool muted = false;
 };
-//最近一条命令执行得怎么样
+
 enum class CommandPhase
 {
     None,
@@ -42,7 +46,7 @@ enum class CommandPhase
     Failed,
     Cancelled
 };
-
+// CommandStatus 描述了最近一条命令的执行状态。
 struct CommandStatus
 {
     std::uint64_t id = 0;
@@ -50,7 +54,7 @@ struct CommandStatus
     CommandPhase phase = CommandPhase::None;
     std::string error_message;
 };
-
+// AsyncPlayerStatus 描述了 AsyncPlayerController 的整体状态。
 struct AsyncPlayerStatus
 {
     PlayerSnapshot player;
@@ -58,17 +62,18 @@ struct AsyncPlayerStatus
 
     std::size_t pending_commands = 0;
 
-    bool close_requested = false;
     bool closed = false;
 };
 
 class AsyncPlayerController
 {
 public:
+    using PipelineFactory = std::function<std::unique_ptr<MediaPipeline>()>;
+
     static constexpr std::size_t kMaxPendingCommands = 32;
 
     AsyncPlayerController();
-    explicit AsyncPlayerController(PlayerController::PipelineFactory factory);
+    explicit AsyncPlayerController(PipelineFactory factory);
     ~AsyncPlayerController();
 
     AsyncPlayerController(const AsyncPlayerController&) = delete;
@@ -76,13 +81,9 @@ public:
 
     bool submit(PlayerCommand command);
 
-    PlayerSnapshot snapshot() const;
     AsyncPlayerStatus status() const;
 
-    std::size_t pending_command_count() const;
-
     void request_close();
-    bool closed() const;
 
 private:
     struct QueuedCommand
@@ -92,7 +93,13 @@ private:
     };
 
     void worker_loop();
-    void publish_snapshot(const PlayerSnapshot& snapshot);
+    void publish_current_snapshot();
+
+    bool open_pipeline(const std::string& filename);
+    bool stop_pipeline();
+    bool execute_command(const PlayerCommand& command);
+    void finalize_pipeline_if_ready();
+    PlayerSnapshot make_player_snapshot() const;
 
 private:
     mutable std::mutex mutex_;
@@ -107,8 +114,14 @@ private:
 
     bool close_requested_ = false;
     bool closed_ = false;
-    //pipeline_factory_ 必须在 worker_ 前面声明，以保证工作线程启动之前，Factory 已经完成初始化。
-    PlayerController::PipelineFactory pipeline_factory_;
+
+    // These members are owned by worker_ and are declared before it so they
+    // are fully initialized before the thread starts.
+    PipelineFactory pipeline_factory_;
+    std::unique_ptr<MediaPipeline> pipeline_;
+    std::string last_error_;
+    double volume_ = 1.0;
+    bool muted_ = false;
 
     std::thread worker_;
 };

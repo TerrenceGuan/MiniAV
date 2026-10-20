@@ -1,7 +1,9 @@
 #include "Audio/AudioOutput.h"
 #include "Pipeline/MediaPipeline.h"
 #include "Player/AsyncPlayerController.h"
-#include "Player/PlayerController.h"
+#include "Tests/AsyncControllerHarness.h"
+#include "Tests/Support/TestRunner.h"
+#include "Tests/Support/TestWait.h"
 #include "Video/VideoOutput.h"
 
 #include <atomic>
@@ -23,34 +25,18 @@
 namespace
 {
 
+// Scope: deterministic overlap between lifecycle operations. Ordinary
+// controller behavior belongs to AsyncPlayerControllerTest and
+// PlayerSessionTest.
+
 using namespace std::chrono_literals;
+using miniav::test::wait_until;
 
 std::string g_media_a;
 std::string g_media_b;
 std::string g_corrupt_media;
 constexpr auto kControlTimeout = 5s;
 constexpr auto kEofTimeout = 15s;
-
-template<typename Predicate>
-bool wait_until(Predicate&& predicate, std::chrono::milliseconds timeout)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-
-    while(std::chrono::steady_clock::now() < deadline)
-    {
-        if(predicate())
-        {
-            return true;
-        }
-
-        // AsyncPlayerController deliberately exposes snapshots rather than a
-        // public completion condition variable. This short bounded poll only
-        // observes public state; race timing is driven by the fake outputs.
-        std::this_thread::sleep_for(1ms);
-    }
-
-    return predicate();
-}
 
 class ScopeExit
 {
@@ -232,6 +218,9 @@ private:
     std::atomic<int> sample_rate_{0};
     std::atomic<int> channels_{0};
     std::atomic<std::uint64_t> total_samples_{0};
+    std::atomic<std::uint64_t> generation_{0};
+    std::atomic<bool> clock_valid_{false};
+    std::atomic<bool> paused_{false};
     std::atomic<double> volume_{1.0};
     std::atomic<bool> muted_{false};
 };
@@ -306,28 +295,29 @@ public:
         probe_->total_samples_.fetch_add(
             static_cast<std::uint64_t>(buffer.samples),
             std::memory_order_relaxed);
+        probe_->generation_.store(
+            buffer.generation,
+            std::memory_order_relaxed);
+        probe_->clock_valid_.store(true, std::memory_order_release);
 
         return true;
     }
 
-    double clock_seconds() const override
+    AudioClockSnapshot clock_snapshot() const override
     {
         const int sample_rate =
             probe_->sample_rate_.load(std::memory_order_relaxed);
 
-        if(sample_rate <= 0)
-        {
-            return 0.0;
-        }
-
-        return static_cast<double>(
-                   probe_->total_samples_.load(std::memory_order_relaxed)) /
-               static_cast<double>(sample_rate);
-    }
-
-    bool clock_started() const override
-    {
-        return probe_->total_samples_.load(std::memory_order_relaxed) > 0;
+        AudioClockSnapshot snapshot;
+        snapshot.elapsed_seconds = sample_rate > 0
+            ? static_cast<double>(probe_->total_samples_.load(
+                  std::memory_order_relaxed)) / static_cast<double>(sample_rate)
+            : 0.0;
+        snapshot.generation = probe_->generation_.load(
+            std::memory_order_relaxed);
+        snapshot.valid = probe_->clock_valid_.load(std::memory_order_acquire);
+        snapshot.paused = probe_->paused_.load(std::memory_order_relaxed);
+        return snapshot;
     }
 
     void request_stop() override
@@ -366,14 +356,19 @@ public:
 
     void pause() override
     {
+        probe_->paused_.store(true, std::memory_order_relaxed);
     }
 
     void resume() override
     {
+        probe_->paused_.store(false, std::memory_order_relaxed);
     }
 
-    void reset_for_seek() override
+    void reset_for_seek(std::uint64_t generation) override
     {
+        probe_->generation_.store(generation, std::memory_order_relaxed);
+        probe_->total_samples_.store(0, std::memory_order_relaxed);
+        probe_->clock_valid_.store(false, std::memory_order_release);
     }
 
     bool set_volume(double volume) override
@@ -505,7 +500,7 @@ std::unique_ptr<MediaPipeline> make_pipeline(
         std::make_unique<ControlledVideoOutput>(video_probe));
 }
 
-PlayerController::PipelineFactory make_factory(
+AsyncPlayerController::PipelineFactory make_factory(
     std::shared_ptr<AudioProbe> audio_probe,
     std::shared_ptr<VideoProbe> video_probe)
 {
@@ -566,7 +561,7 @@ bool close_and_wait(AsyncPlayerController& controller, const char* test_name)
 
     if(!wait_until([&controller]()
        {
-           return controller.closed();
+           return controller.status().closed;
        }, kControlTimeout))
     {
         std::cerr << test_name << ": Close timed out\n";
@@ -620,7 +615,7 @@ bool test_close_at_eof()
         return false;
     }
 
-    const PlayerSnapshot final_snapshot = controller.snapshot();
+    const PlayerSnapshot final_snapshot = controller.status().player;
 
     if(final_snapshot.state != PlayerState::Stopped ||
        !final_snapshot.error_message.empty() ||
@@ -667,7 +662,7 @@ bool test_close_during_output_error()
         return false;
     }
 
-    const PlayerSnapshot final_snapshot = controller.snapshot();
+    const PlayerSnapshot final_snapshot = controller.status().player;
 
     if(final_snapshot.state != PlayerState::Error ||
        final_snapshot.error_message.find("AudioOutput write failed") ==
@@ -718,7 +713,7 @@ bool test_close_during_decoder_error()
         return false;
     }
 
-    const PlayerSnapshot final_snapshot = controller.snapshot();
+    const PlayerSnapshot final_snapshot = controller.status().player;
 
     if(final_snapshot.state != PlayerState::Error ||
        final_snapshot.error_message.find("Decoder") == std::string::npos ||
@@ -789,7 +784,7 @@ bool test_seek_stop_overlap()
     video->release_generation_change();
 
     if(!wait_for_command(controller, stop_id, CommandPhase::Succeeded) ||
-       controller.snapshot().state != PlayerState::Stopped)
+       controller.status().player.state != PlayerState::Stopped)
     {
         std::cerr << kName << ": Stop did not win the overlap\n";
         return false;
@@ -819,7 +814,7 @@ bool test_rapid_a_stop_b()
 
     std::atomic<int> session_count{0};
 
-    PlayerController::PipelineFactory factory =
+    AsyncPlayerController::PipelineFactory factory =
         [first_audio, first_video, second_audio, second_video,
          &session_count]()
         {
@@ -873,7 +868,7 @@ bool test_rapid_a_stop_b()
     first_audio->release_stop_return();
 
     if(!wait_for_command(controller, open_b_id, CommandPhase::Succeeded) ||
-       controller.snapshot().state != PlayerState::Playing ||
+       controller.status().player.state != PlayerState::Playing ||
        session_count.load() != 2)
     {
         std::cerr << kName << ": B did not replace A cleanly\n";
@@ -962,7 +957,7 @@ bool test_concurrent_volume_updates()
         return false;
     }
 
-    const PlayerSnapshot snapshot = controller.snapshot();
+    const PlayerSnapshot snapshot = controller.status().player;
 
     if(snapshot.state != PlayerState::Playing ||
        std::abs(snapshot.volume - 0.375) > 1e-12 ||
@@ -990,7 +985,7 @@ bool test_concurrent_snapshot_reads()
     });
     const auto video = std::make_shared<VideoProbe>();
 
-    PlayerController controller(make_factory(audio, video));
+    SynchronousControllerHarness controller(make_factory(audio, video));
 
     if(!controller.open(g_media_a))
     {
@@ -1014,11 +1009,13 @@ bool test_concurrent_snapshot_reads()
 
                 if(!std::isfinite(snapshot.position_seconds) ||
                    snapshot.position_seconds < 0.0 ||
-                   !std::isfinite(snapshot.duration_seconds) ||
-                   snapshot.duration_seconds < 0.0 ||
+                   !snapshot.duration_seconds.has_value() ||
+                   !std::isfinite(*snapshot.duration_seconds) ||
+                   *snapshot.duration_seconds < 0.0 ||
                    !std::isfinite(snapshot.volume) ||
                    snapshot.volume < 0.0 || snapshot.volume > 1.0 ||
-                   !snapshot.media_info_valid ||
+                   (!snapshot.media_info.has_video &&
+                    !snapshot.media_info.has_audio) ||
                    !snapshot.error_message.empty())
                 {
                     snapshots_valid.store(false);
@@ -1080,7 +1077,7 @@ bool test_repeated_session_control()
     std::mutex probes_mutex;
     std::vector<std::shared_ptr<AudioProbe>> audio_probes;
 
-    PlayerController controller(
+    SynchronousControllerHarness controller(
         [&session_count, &probes_mutex, &audio_probes]()
         {
             auto audio = std::make_shared<AudioProbe>(AudioPlan{
@@ -1116,7 +1113,7 @@ bool test_repeated_session_control()
         const PlayerSnapshot opened = controller.snapshot();
 
         if(opened.state != PlayerState::Playing ||
-           !opened.media_info_valid ||
+           (!opened.media_info.has_video && !opened.media_info.has_audio) ||
            std::abs(opened.volume - volume) > 1e-12)
         {
             std::cerr << kName << ": invalid Open snapshot at "
@@ -1168,12 +1165,6 @@ bool test_repeated_session_control()
     return true;
 }
 
-struct TestCase
-{
-    const char* name;
-    bool (*run)();
-};
-
 } // namespace
 
 int main(int argc, char* argv[])
@@ -1190,7 +1181,7 @@ int main(int argc, char* argv[])
     g_media_b = argv[2];
     g_corrupt_media = argv[3];
 
-    const TestCase tests[] = {
+    const miniav::test::TestCase tests[] = {
         {"Close x EOF", test_close_at_eof},
         {"Close x Output Error", test_close_during_output_error},
         {"Close x Decoder Error", test_close_during_decoder_error},
@@ -1201,19 +1192,5 @@ int main(int argc, char* argv[])
         {"repeated session control", test_repeated_session_control}
     };
 
-    for(const TestCase& test : tests)
-    {
-        std::cout << "[ RUN      ] " << test.name << '\n';
-
-        if(!test.run())
-        {
-            std::cerr << "[  FAILED  ] " << test.name << '\n';
-            return 1;
-        }
-
-        std::cout << "[       OK ] " << test.name << '\n';
-    }
-
-    std::cout << "R5 concurrency checks passed\n";
-    return 0;
+    return miniav::test::run_test_cases("R5 concurrency", tests);
 }

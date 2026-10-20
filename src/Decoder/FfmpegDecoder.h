@@ -1,26 +1,24 @@
 #pragma once
+
 #include "Common/Status.h"
 #include "Ffmpeg/FfmpegWrapper.h"
 
 #include <functional>
+#include <string>
 
-class AudioDecoder
+class FfmpegDecoder
 {
 public:
-    AudioDecoder();
-
-    ~AudioDecoder();
-
     using FrameCallback = std::function<void(AVFramePtr)>;
 
-    DecoderStatus open(const AVCodecParameters * codec_parameters);
+    explicit FfmpegDecoder(std::string name);
 
+    DecoderStatus open(const AVCodecParameters* codec_parameters);
     DecodeResult decode(const AVPacket& packet, FrameCallback callback);
-
     bool flush(FrameCallback callback);
-
     bool reset();
-private:
 
+private:
+    std::string name_;
     AVCodecContextPtr codec_context_;
 };

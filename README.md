@@ -142,7 +142,7 @@ flowchart LR
 | 路径 | 内容 |
 | --- | --- |
 | `src/App/` | GUI 与 CLI 入口 |
-| `src/Player/` | 同步/异步控制器与状态快照 |
+| `src/Player/` | 异步控制器、命令状态与播放器快照 |
 | `src/Pipeline/` | 播放会话、worker、控制与诊断 |
 | `src/Decoder/` | 音视频解码与音频重采样 |
 | `src/Queue/` | 有界队列、背压和指标 |

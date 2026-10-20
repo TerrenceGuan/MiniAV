@@ -1,26 +1,8 @@
-#include "Audio/DummyAudioOutput.h"
 #include "Pipeline/MediaPipeline.h"
-#include "Video/VideoOutput.h"
+#include "Tests/Support/TestOutputs.h"
 
 #include <iostream>
 #include <memory>
-
-namespace {
-
-class HeadlessVideoOutput final : public VideoOutput {
-  public:
-    bool open(int width, int height) override {
-        return width > 0 && height > 0;
-    }
-
-    bool render(const AVFrame&) override {
-        return true;
-    }
-
-    void close() override {}
-};
-
-} // namespace
 
 int main(int argc, char* argv[]) {
     if (argc != 2) {
@@ -28,15 +10,11 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    MediaPipeline pipeline(std::make_unique<DummyAudioOutput>(),
-                           std::make_unique<HeadlessVideoOutput>());
+    MediaPipeline pipeline(
+        std::make_unique<miniav::test::TestAudioOutput>(),
+        std::make_unique<miniav::test::TestVideoOutput>());
 
-    if (!pipeline.open(argv[1])) {
-        std::cerr << "corrupt fixture was not container-readable\n";
-        return 1;
-    }
-
-    if (!pipeline.prepare_decoder() || !pipeline.start()) {
+    if (!pipeline.start(argv[1])) {
         std::cerr << "corrupt fixture did not reach runtime decoding\n";
         return 1;
     }

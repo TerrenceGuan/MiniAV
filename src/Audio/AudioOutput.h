@@ -1,6 +1,17 @@
 #pragma once
 #include "AudioBuffer.h"
 
+#include <cstdint>
+
+struct AudioClockSnapshot
+{
+    // 当前 seek generation 内已经播放的相对时间。
+    double elapsed_seconds = 0.0;
+    std::uint64_t generation = 0;
+    bool valid = false;
+    bool paused = false;
+};
+
 enum class AudioCloseMode
 {
     Drain,      // AudioOutput 已经播放完所有数据，时钟停止。
@@ -18,9 +29,7 @@ public:
 
     virtual bool write(const AudioBuffer& buffer) = 0;
 
-    virtual double clock_seconds() const = 0;
-
-    virtual bool clock_started() const = 0;
+    virtual AudioClockSnapshot clock_snapshot() const = 0;
 
     virtual void close(AudioCloseMode mode) = 0;
 
@@ -28,7 +37,7 @@ public:
 
     virtual void resume() = 0;
 
-    virtual void reset_for_seek() = 0;
+    virtual void reset_for_seek(std::uint64_t generation) = 0;
 
     // volume 范围：[0.0, 1.0]  1.0 = 原始音量，0.0 = 无声
     virtual bool set_volume(double volume) = 0;

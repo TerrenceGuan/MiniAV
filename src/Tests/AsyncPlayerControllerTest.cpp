@@ -1,79 +1,51 @@
 
 #include "Player/AsyncPlayerController.h"
+#include "Tests/Support/TestPipeline.h"
+#include "Tests/Support/TestRunner.h"
+#include "Tests/Support/TestWait.h"
 
 #include <chrono>
 #include <iostream>
-#include <thread>
-#include <atomic>
-#include <cmath>
-#include <vector>
 
 namespace
 {
 constexpr const char* kMediaPath = "samples/BeatTest.mp4";
+
+// Scope: asynchronous command admission, ordering, status reporting and
+// close races. Session snapshots and lifecycle semantics live in
+// PlayerSessionTest; deterministic data races live in R5ConcurrencyTest.
 
 bool wait_for_state(
     AsyncPlayerController& controller,
     PlayerState expected,
     std::chrono::milliseconds timeout)
 {
-    const auto deadline =
-        std::chrono::steady_clock::now() + timeout;
-
-    while(std::chrono::steady_clock::now() < deadline)
-    {
-        if(controller.snapshot().state == expected)
+    return miniav::test::wait_until(
+        [&controller, expected]()
         {
-            return true;
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(5));
-    }
-
-    return controller.snapshot().state == expected;
+            return controller.status().player.state == expected;
+        },
+        timeout,
+        std::chrono::milliseconds(5));
 }
 
 bool wait_for_close(
     AsyncPlayerController& controller,
     std::chrono::milliseconds timeout)
 {
-    const auto deadline =
-        std::chrono::steady_clock::now() + timeout;
-
-    while(std::chrono::steady_clock::now() < deadline)
-    {
-        if(controller.closed())
+    return miniav::test::wait_until(
+        [&controller]()
         {
-            return true;
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(5));
-    }
-
-    return controller.closed();
-}
-
-bool test_initial_state()
-{
-    AsyncPlayerController controller;
-
-    return controller.snapshot().state == PlayerState::Idle;
-}
-
-bool test_invalid_seek()
-{
-    AsyncPlayerController controller;
-
-    return !controller.submit({
-        PlayerCommandType::Seek, "", -1.0
-    });
+            return controller.status().closed;
+        },
+        timeout,
+        std::chrono::milliseconds(5));
 }
 
 bool test_async_open_and_stop()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.submit({
         PlayerCommandType::Open, kMediaPath, 0.0
@@ -114,7 +86,8 @@ bool test_async_open_and_stop()
 
 bool test_close_rejects_commands()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     controller.request_close();
     controller.request_close();
@@ -140,7 +113,8 @@ bool test_close_rejects_commands()
 
 bool test_close_during_playback()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.submit({
         PlayerCommandType::Open, kMediaPath, 0.0
@@ -168,13 +142,14 @@ bool test_close_during_playback()
         return false;
     }
 
-    return controller.snapshot().state == PlayerState::Stopped;
+    return controller.status().player.state == PlayerState::Stopped;
 }
 
 
 bool test_rapid_seek_submission()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     constexpr int kSeekCount = 1000;
 
@@ -191,7 +166,7 @@ bool test_rapid_seek_submission()
         }
     }
 
-    const auto pending = controller.pending_command_count();
+    const auto pending = controller.status().pending_commands;
 
     // Worker 可能已经取走命令，因此允许为 0。
     // 但连续 Seek 合并后，不应积压数百个命令。
@@ -217,7 +192,8 @@ bool test_open_close_race()
 
     for(int i = 0; i < kIterations; ++i)
     {
-        AsyncPlayerController controller;
+        AsyncPlayerController controller(
+            miniav::test::make_test_pipeline_factory());
 
         if(!controller.submit({
             PlayerCommandType::Open,
@@ -258,108 +234,15 @@ bool test_open_close_race()
     return true;
 }
 
-bool test_concurrent_snapshot_reads()
-{
-    AsyncPlayerController controller;
-
-    if(!controller.submit({
-        PlayerCommandType::Open,
-        kMediaPath,
-        0.0
-    }))
-    {
-        return false;
-    }
-
-    std::atomic<bool> running{true};
-    std::atomic<bool> valid{true};
-
-    constexpr int kReaderCount = 4;
-
-    std::vector<std::thread> readers;
-    readers.reserve(kReaderCount);
-
-    for(int i = 0; i < kReaderCount; ++i)
-    {
-        readers.emplace_back([&]()
-        {
-            while(running.load())
-            {
-                const auto snapshot = controller.snapshot();
-
-                if(!std::isfinite(snapshot.position_seconds) ||
-                   snapshot.position_seconds < 0.0)
-                {
-                    valid.store(false);
-                    break;
-                }
-
-                if(!std::isfinite(snapshot.duration_seconds) ||
-                   snapshot.duration_seconds < 0.0)
-                {
-                    valid.store(false);
-                    break;
-                }
-            }
-        });
-    }
-
-    // 与后台 Snapshot 读取同时提交控制命令。
-    for(int i = 0; i < 100; ++i)
-    {
-        if(!controller.submit({
-            PlayerCommandType::Seek,
-            "",
-            static_cast<double>(i % 10)
-        }))
-        {
-            valid.store(false);
-            break;
-        }
-    }
-
-    // 控制线程继续运行一小段时间。
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(100));
-
-    controller.request_close();
-
-    const bool close_completed = wait_for_close(
-        controller,
-        std::chrono::seconds(5));
-
-    running.store(false);
-
-    for(auto& reader : readers)
-    {
-        reader.join();
-    }
-
-    if(!close_completed)
-    {
-        std::cerr << "Concurrent snapshot: Close timed out\n";
-        return false;
-    }
-
-    if(!valid.load())
-    {
-        std::cerr << "Concurrent snapshot: invalid data\n";
-        return false;
-    }
-
-    return true;
-}
-
 bool wait_for_command_phase(
     AsyncPlayerController& controller,
     std::uint64_t command_id,
     CommandPhase expected,
     std::chrono::milliseconds timeout)
 {
-    const auto deadline =
-        std::chrono::steady_clock::now() + timeout;
-
-    while(std::chrono::steady_clock::now() < deadline)
+    bool superseded = false;
+    const bool completed = miniav::test::wait_until(
+        [&controller, command_id, expected, &superseded]()
     {
         const auto status = controller.status();
 
@@ -371,19 +254,22 @@ bool wait_for_command_phase(
 
         if(status.command.id != command_id)
         {
-            return false;
+            superseded = true;
+            return true;
         }
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(5));
-    }
+        return false;
+    },
+        timeout,
+        std::chrono::milliseconds(5));
 
-    return false;
+    return completed && !superseded;
 }
 
 bool test_command_success_status()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     // 没有播放会话时，Stop 是成功的空操作。
     if(!controller.submit({
@@ -417,7 +303,8 @@ bool test_command_success_status()
 
 bool test_command_failure_status()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.submit({
         PlayerCommandType::Open,
@@ -454,7 +341,8 @@ bool test_command_failure_status()
 
 bool test_bounded_queue_and_stop_priority()
 {
-    AsyncPlayerController controller;
+    AsyncPlayerController controller(
+        miniav::test::make_test_pipeline_factory());
 
     constexpr int kAttempts = 5000;
 
@@ -466,7 +354,7 @@ bool test_bounded_queue_and_stop_priority()
             PlayerCommandType::Pause, "", 0.0
         });
 
-        if(controller.pending_command_count() >
+        if(controller.status().pending_commands >
            AsyncPlayerController::kMaxPendingCommands)
         {
             std::cerr << "Command queue exceeded capacity\n";
@@ -510,21 +398,18 @@ bool test_bounded_queue_and_stop_priority()
 
 int main()
 {
-    if(!test_initial_state() ||
-       !test_invalid_seek() ||
-       !test_async_open_and_stop() ||
-       !test_close_rejects_commands() ||
-       !test_close_during_playback()|| 
-       !test_rapid_seek_submission()|| 
-       !test_open_close_race()|| 
-       !test_concurrent_snapshot_reads()|| 
-       !test_command_success_status()|| 
-       !test_command_failure_status()|| 
-       !test_bounded_queue_and_stop_priority())
-    {
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"async open and stop", test_async_open_and_stop},
+        {"close rejects commands", test_close_rejects_commands},
+        {"close during playback", test_close_during_playback},
+        {"rapid seek submission", test_rapid_seek_submission},
+        {"open close race", test_open_close_race},
+        {"command success status", test_command_success_status},
+        {"command failure status", test_command_failure_status},
+        {"bounded queue and stop priority", test_bounded_queue_and_stop_priority}
+    };
 
-    std::cout << "AsyncPlayerController checks passed\n";
-    return 0;
+    return miniav::test::run_test_cases(
+        "AsyncPlayerController",
+        tests);
 }

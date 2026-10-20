@@ -1,4 +1,5 @@
 #include "Common/Logger.h"
+#include "Tests/Support/TestRunner.h"
 
 #include <iostream>
 #include <sstream>
@@ -76,16 +77,10 @@ bool test_concurrent_records_are_not_interleaved() {
 } // namespace
 
 int main() {
-    if (!test_level_filter()) {
-        std::cerr << "logger level filter failed\n";
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"level filter", test_level_filter},
+        {"concurrent records are not interleaved", test_concurrent_records_are_not_interleaved}
+    };
 
-    if (!test_concurrent_records_are_not_interleaved()) {
-        std::cerr << "logger concurrent record test failed\n";
-        return 1;
-    }
-
-    std::cout << "logger checks passed\n";
-    return 0;
+    return miniav::test::run_test_cases("logger", tests);
 }

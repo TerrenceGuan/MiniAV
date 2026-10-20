@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Pipeline/PacketSink.h"
 #include "Queue/PacketQueue.h"
 
 #include <condition_variable>
@@ -8,7 +7,7 @@
 #include <cstdint>
 #include <mutex>
 
-class PacketDispatcher : public PacketSink
+class PacketDispatcher
 {
 public:
     PacketDispatcher(
@@ -24,7 +23,7 @@ public:
     PacketDispatcher(PacketDispatcher&&) = delete;
     PacketDispatcher& operator=(PacketDispatcher&&) = delete;
 
-    void on_packet(AVPacketPtr packet) override;
+    void dispatch(AVPacketPtr packet);
 
     void set_stream_index(int video_index,int audio_index);
 

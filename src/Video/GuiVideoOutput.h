@@ -47,24 +47,9 @@ public:
             return false;
         }
 
-        return mailbox_->publish(frame, generation_);
-    }
-
-    bool render(const AVFrame& frame, std::uint64_t generation) override
-    {
-        if(!opened_ || !mailbox_)
-        {
-            return false;
-        }
-
-        if(generation != mailbox_->generation())
-        {
-            // Seek 已切换，旧帧被正常淘汰，
-            // 不能作为播放器错误。
-            return true;
-        }
-
-        const bool published = mailbox_->publish(frame,generation);
+        const std::uint64_t generation =
+            generation_.load(std::memory_order_acquire);
+        const bool published = mailbox_->publish(frame, generation);
 
         if(!published)
         {
@@ -72,24 +57,13 @@ public:
                 "GUI frame publish failed: generation=" +
                 std::to_string(generation) +
                 ", mailboxGeneration=" +
-                std::to_string(mailbox_->generation())
-            );
+                std::to_string(mailbox_->generation()));
         }
-        else if(!first_frame_logged_.exchange(
-                    true,
-                    std::memory_order_acq_rel))
+        else if(!first_frame_logged_.exchange(true, std::memory_order_acq_rel))
         {
             LOG_INFO(
                 "GUI first frame published: generation=" +
-                std::to_string(generation)
-            );
-        }
-
-        // publish 与 Seek 可能并发。
-        // 如果 Seek 已切换，发布失败视为旧帧淘汰。
-        if(!published && generation != mailbox_->generation())
-        {
-            return true;
+                std::to_string(generation));
         }
 
         return published;

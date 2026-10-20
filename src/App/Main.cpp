@@ -19,12 +19,6 @@ namespace
         // 输入路径不存在或无法检查。
         InputError = 3,
 
-        // FFmpeg 无法打开输入媒体。
-        MediaOpenError = 4,
-
-        // Decoder 初始化失败。
-        DecoderInitError = 5,
-
         // Pipeline 无法启动。
         PlaybackStartError = 6,
 
@@ -127,28 +121,19 @@ int main(int argc, char* argv[])
 
     MediaPipeline pipeline;
 
-    if(!pipeline.open(media_path.string()))
+    if(!pipeline.start(media_path.string()))
     {
         std::cerr
-            << "Error: failed to open media file: "
-            << media_path
-            << '\n';
+            << "Error: failed to start playback";
 
-        return exit_code(ExitCode::MediaOpenError);
-    }
+        const std::string error = pipeline.error_message();
 
-    LOG_INFO("Opened media file successfully");
+        if(!error.empty())
+        {
+            std::cerr << ": " << error;
+        }
 
-    if(!pipeline.prepare_decoder())
-    {
-        std::cerr << "Error: failed to initialize media decoders.\n";
-
-        return exit_code(ExitCode::DecoderInitError);
-    }
-
-    if(!pipeline.start())
-    {
-        std::cerr << "Error: failed to start playback.\n";
+        std::cerr << '\n';
 
         return exit_code(ExitCode::PlaybackStartError);
     }

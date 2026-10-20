@@ -160,14 +160,12 @@ miniav_enable_warnings(miniav_imgui)
 
 set(
     MINIAV_CORE_SOURCES
-    src/Audio/DummyAudioOutput.cpp
     src/Audio/SdlAudioOutput.cpp
     src/Common/Logger.cpp
     src/Common/WindowsUtf8.cpp
     src/Clock/PlaybackClock.cpp
-    src/Decoder/AudioDecoder.cpp
     src/Decoder/AudioResampler.cpp
-    src/Decoder/VideoDecoder.cpp
+    src/Decoder/FfmpegDecoder.cpp
     src/Ffmpeg/FfmpegError.cpp
     src/Media/MediaReader.cpp
     src/Media/MediaUtils.cpp
@@ -176,7 +174,6 @@ set(
     src/Pipeline/MediaPipelineDiagnostics.cpp
     src/Pipeline/MediaPipelineWorkers.cpp
     src/Pipeline/PacketDispatcher.cpp
-    src/Player/PlayerController.cpp
     src/Player/AsyncPlayerController.cpp
     src/Queue/AudioQueue.cpp
     src/Queue/FrameQueue.cpp
@@ -292,69 +289,69 @@ if(BUILD_TESTING)
         miniav_configure_test_runtime(${test_name})
     endfunction()
 
-    add_executable(
+    function(miniav_add_test_target target_name source_file)
+        add_executable(${target_name} ${source_file})
+        target_link_libraries(${target_name} PRIVATE miniav_core)
+        miniav_enable_warnings(${target_name})
+    endfunction()
+
+    function(miniav_add_test test_name target_name source_file label timeout_seconds)
+        miniav_add_test_target(${target_name} ${source_file})
+        miniav_register_test(
+            ${test_name}
+            ${target_name}
+            ${label}
+            ${timeout_seconds}
+        )
+    endfunction()
+
+    miniav_add_test(
+        packet_backpressure
         packet_backpressure_test
         src/Tests/PacketBackpressureTest.cpp
+        unit
+        10
     )
-    target_link_libraries(packet_backpressure_test PRIVATE miniav_core)
-    miniav_enable_warnings(packet_backpressure_test)
-    miniav_register_test(packet_backpressure packet_backpressure_test unit 10)
 
-    add_executable(queue_contract_test src/Tests/QueueContractTest.cpp)
-    target_link_libraries(queue_contract_test PRIVATE miniav_core)
-    miniav_enable_warnings(queue_contract_test)
-    miniav_register_test(queue_contract queue_contract_test unit 10)
+    miniav_add_test(
+        queue_contract
+        queue_contract_test
+        src/Tests/QueueContractTest.cpp
+        unit
+        10
+    )
 
-    add_executable(player_state_test src/Tests/PlayerStateTest.cpp)
-    target_link_libraries(player_state_test PRIVATE miniav_core)
-    miniav_enable_warnings(player_state_test)
-    miniav_register_test(player_state player_state_test integration 30)
+    miniav_add_test(
+        player_state
+        player_state_test
+        src/Tests/PlayerStateTest.cpp
+        integration
+        30
+    )
     set_tests_properties(
         player_state
         PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 
-    add_executable(
-        player_controller_test
-        src/Tests/PlayerControllerTest.cpp
-    )
-
-    target_link_libraries(
-        player_controller_test
-        PRIVATE miniav_core
-    )
-
-    miniav_enable_warnings(player_controller_test)
-
-    miniav_register_test(
-        player_controller
-        player_controller_test
+    miniav_add_test(
+        player_session
+        player_session_test
+        src/Tests/PlayerSessionTest.cpp
         integration
         30
     )
 
     set_tests_properties(
-        player_controller
+        player_session
         PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 
-    add_executable(
-        async_player_controller_test    
+    miniav_add_test(
+        async_player_controller
+        async_player_controller_test
         src/Tests/AsyncPlayerControllerTest.cpp
-    )
-
-    target_link_libraries(
-        async_player_controller_test
-        PRIVATE miniav_core
-    )
-
-    miniav_enable_warnings(async_player_controller_test)
-
-    miniav_register_test(
-        async_player_controller
-        async_player_controller_test
         integration
         30
     )
@@ -367,20 +364,18 @@ if(BUILD_TESTING)
 
 
 
-    add_executable(playback_clock_test src/Tests/PlaybackClockTest.cpp)
-    target_link_libraries(playback_clock_test PRIVATE miniav_core)
-    miniav_enable_warnings(playback_clock_test)
-    miniav_register_test(playback_clock playback_clock_test unit 10)
-
-    add_executable(video_sync_test src/Tests/VideoSyncTest.cpp)
-    target_link_libraries(video_sync_test PRIVATE miniav_core)
-    miniav_enable_warnings(video_sync_test)
-    miniav_register_test(video_sync video_sync_test unit 10)
-
-    add_executable(logger_test src/Tests/LoggerTest.cpp)
-    target_link_libraries(logger_test PRIVATE miniav_core)
-    miniav_enable_warnings(logger_test)
-    miniav_register_test(logger logger_test unit 10)
+    miniav_add_test(
+        playback_clock playback_clock_test
+        src/Tests/PlaybackClockTest.cpp unit 10
+    )
+    miniav_add_test(
+        video_sync video_sync_test
+        src/Tests/VideoSyncTest.cpp unit 10
+    )
+    miniav_add_test(
+        logger logger_test
+        src/Tests/LoggerTest.cpp unit 10
+    )
 
     find_program(
         MINIAV_FFMPEG_EXECUTABLE
@@ -409,12 +404,10 @@ if(BUILD_TESTING)
         TIMEOUT 30
     )
 
-    add_executable(
+    miniav_add_test_target(
         single_stream_test
         src/Tests/SingleStreamTest.cpp
     )
-    target_link_libraries(single_stream_test PRIVATE miniav_core)
-    miniav_enable_warnings(single_stream_test)
     add_test(
         NAME single_stream_playback
         COMMAND
@@ -431,12 +424,10 @@ if(BUILD_TESTING)
     )
     miniav_configure_test_runtime(single_stream_playback)
 
-    add_executable(
+    miniav_add_test_target(
         corrupt_media_test
         src/Tests/CorruptMediaTest.cpp
     )
-    target_link_libraries(corrupt_media_test PRIVATE miniav_core)
-    miniav_enable_warnings(corrupt_media_test)
     add_test(
         NAME corrupt_media_error
         COMMAND
@@ -452,15 +443,10 @@ if(BUILD_TESTING)
     )
     miniav_configure_test_runtime(corrupt_media_error)
 
-    add_executable(
-        integration_regression_test
-        src/Tests/IntegrationRegressionTest.cpp
-    )
-    target_link_libraries(integration_regression_test PRIVATE miniav_core)
-    miniav_enable_warnings(integration_regression_test)
-    miniav_register_test(
+    miniav_add_test(
         integration_regression
         integration_regression_test
+        src/Tests/IntegrationRegressionTest.cpp
         integration
         120
     )
@@ -470,13 +456,10 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 
-    # These tests construct the real SDL audio/video outputs.  Keep them from
-    # competing for the same process-external devices during parallel CTest
-    # runs; the pure headless tests remain fully parallel.
+    # The integration regression deliberately exercises the real SDL
+    # audio/video outputs. The state and controller suites inject headless
+    # outputs and can run in parallel without process-external devices.
     set_tests_properties(
-        player_state
-        player_controller
-        async_player_controller
         integration_regression
         PROPERTIES
         RESOURCE_LOCK miniav_sdl_io
@@ -508,95 +491,42 @@ if(BUILD_TESTING)
 
     miniav_configure_test_runtime(cli_behavior)
 
-    add_executable(
-        video_frame_mailbox_test
-        src/Tests/VideoFrameMailboxTest.cpp
-    )
-
-    target_link_libraries(
-        video_frame_mailbox_test
-        PRIVATE
-        miniav_core
-    )
-
-    miniav_enable_warnings(video_frame_mailbox_test)
-
-    miniav_register_test(
+    miniav_add_test(
         video_frame_mailbox
         video_frame_mailbox_test
+        src/Tests/VideoFrameMailboxTest.cpp
         unit
         10
     )
 
-    add_executable(
-        gui_video_output_test
-        src/Tests/GuiVideoOutputTest.cpp
-    )
-
-    target_link_libraries(
-        gui_video_output_test
-        PRIVATE miniav_core
-    )
-
-    miniav_enable_warnings(gui_video_output_test)
-
-    miniav_register_test(
+    miniav_add_test(
         gui_video_output
         gui_video_output_test
+        src/Tests/GuiVideoOutputTest.cpp
         unit
         10
-)
-
-
-    add_executable(
-        pcm_gain_test
-        src/Tests/PcmGainTest.cpp
     )
 
-    target_link_libraries(
-        pcm_gain_test
-        PRIVATE miniav_core
-    )
-
-    miniav_enable_warnings(pcm_gain_test)
-
-    miniav_register_test(
+    miniav_add_test(
         pcm_gain
         pcm_gain_test
+        src/Tests/PcmGainTest.cpp
         unit
         10
     )
 
-    add_executable(
-        windows_utf8_test
-        src/Tests/WindowsUtf8Test.cpp
-    )
-
-    target_link_libraries(
-        windows_utf8_test
-        PRIVATE miniav_core
-    )
-
-    miniav_enable_warnings(windows_utf8_test)
-
-    miniav_register_test(
+    miniav_add_test(
         windows_utf8
         windows_utf8_test
+        src/Tests/WindowsUtf8Test.cpp
         unit
         10
     )
 
-    add_executable(
+    miniav_add_test_target(
         r5_concurrency_test
         src/Tests/R5ConcurrencyTest.cpp
     )
-
-    target_link_libraries(
-        r5_concurrency_test
-        PRIVATE miniav_core
-    )
-
-    miniav_enable_warnings(r5_concurrency_test)
 
     add_test(
         NAME r5_concurrency

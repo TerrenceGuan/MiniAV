@@ -1,35 +1,30 @@
 #include "Pipeline/MediaPipeline.h"
+#include "Tests/Support/TestOutputs.h"
+#include "Tests/Support/TestPipeline.h"
+#include "Tests/Support/TestRunner.h"
+#include "Tests/Support/TestWait.h"
 
-#include <iostream>
 #include <atomic>
+#include <iostream>
 #include <chrono>
 #include <thread>
 
 constexpr const char* kTestMediaPath = "samples/BeatTest.mp4";
 
-bool prepare_pipeline(MediaPipeline& pipeline)
+// Scope: MediaPipeline state transitions and terminal error precedence.
+// Controller command scheduling is covered by the controller test suites.
+
+bool start_pipeline(MediaPipeline& pipeline)
 {
-    if(!pipeline.open(kTestMediaPath))
+    if(!pipeline.start(kTestMediaPath))
     {
-        std::cerr << "prepare pipeline: open failed\n";
+        std::cerr << "start pipeline: start failed\n";
         return false;
     }
 
-    if(pipeline.state() != PlayerState::Opened)
+    if(pipeline.state() != PlayerState::Playing)
     {
-        std::cerr << "prepare pipeline: expected Opened after open\n";
-        return false;
-    }
-
-    if(!pipeline.prepare_decoder())
-    {
-        std::cerr << "prepare pipeline: prepare_decoder failed\n";
-        return false;
-    }
-
-    if(pipeline.state() != PlayerState::Ready)
-    {
-        std::cerr << "prepare pipeline: expected Ready after prepare_decoder\n";
+        std::cerr << "start pipeline: expected Playing after start\n";
         return false;
     }
 
@@ -52,42 +47,28 @@ namespace
 
     bool test_initial_state_is_idle()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
         return expect_state(pipeline, PlayerState::Idle, "initial state");
     }
 
-    bool test_start_before_open_fails()
+    bool test_empty_path_transitions_to_error()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(pipeline.start())
+        if(pipeline.start(""))
         {
-            std::cerr << "start before open: start unexpectedly succeeded\n";
+            std::cerr << "empty path: start unexpectedly succeeded\n";
 
             return false;
         }
 
-        return expect_state(pipeline, PlayerState::Idle, "start before open");
-    }
-
-    bool test_prepare_before_open_fails()
-    {
-        MediaPipeline pipeline;
-
-        if(pipeline.prepare_decoder())
-        {
-            std::cerr << "prepare before open: prepare unexpectedly succeeded\n";
-
-            return false;
-        }
-
-        return expect_state(pipeline, PlayerState::Idle, "prepare before open");
+        return expect_state(pipeline, PlayerState::Error, "empty path");
     }
 
     bool test_wait_before_start_fails()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
         if(pipeline.wait())
         {
@@ -98,70 +79,12 @@ namespace
 
         return expect_state(pipeline, PlayerState::Idle, "wait before start");
     }
-    bool test_open_transitions_to_opened()
-    {
-        MediaPipeline pipeline;
-
-        if(!pipeline.open(kTestMediaPath))
-        {
-            std::cerr << "open transition: open failed\n";
-            return false;
-        }
-
-        return expect_state(
-            pipeline,
-            PlayerState::Opened,
-            "open transition");
-    }
-
-    bool test_repeated_open_fails()
-    {
-        MediaPipeline pipeline;
-
-        if(!pipeline.open(kTestMediaPath))
-        {
-            std::cerr << "repeated open: initial open failed\n";
-            return false;
-        }
-
-        if(pipeline.open(kTestMediaPath))
-        {
-            std::cerr << "repeated open: second open unexpectedly succeeded\n";
-            return false;
-        }
-
-        return expect_state(
-            pipeline,
-            PlayerState::Opened,
-            "repeated open");
-    }
-
-    bool test_prepare_transitions_to_ready()
-    {
-        MediaPipeline pipeline;
-
-        if(!prepare_pipeline(pipeline))
-        {
-            return false;
-        }
-
-        return expect_state(
-            pipeline,
-            PlayerState::Ready,
-            "prepare transition");
-    }
     bool test_start_transitions_to_playing()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "start transition: start failed\n";
             return false;
         }
 
@@ -184,20 +107,14 @@ namespace
     }
     bool test_repeated_start_fails()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
             return false;
         }
 
-        if(!pipeline.start())
-        {
-            std::cerr << "repeated start: first start failed\n";
-            return false;
-        }
-
-        if(pipeline.start())
+        if(pipeline.start(kTestMediaPath))
         {
             std::cerr << "repeated start: second start unexpectedly succeeded\n";
             pipeline.stop();
@@ -217,16 +134,10 @@ namespace
     }
     bool test_stop_transitions_to_stopped()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "stop transition: start failed\n";
             return false;
         }
 
@@ -243,14 +154,9 @@ namespace
     }
     bool test_repeated_stop_succeeds()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
-        {
-            return false;
-        }
-
-        if(!pipeline.start())
+        if(!start_pipeline(pipeline))
         {
             return false;
         }
@@ -274,16 +180,10 @@ namespace
 
     bool test_wait_transitions_to_completed()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "wait transition: start failed\n";
             return false;
         }
 
@@ -308,16 +208,10 @@ namespace
 
     bool test_stop_while_waiting_ends_stopped()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "stop while waiting: start failed\n";
             return false;
         }
 
@@ -356,16 +250,10 @@ namespace
     }
     bool test_pause_resume_transitions()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "pause resume: start failed\n";
             return false;
         }
 
@@ -405,14 +293,9 @@ namespace
     }
     bool test_repeated_pause_fails()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
-        {
-            return false;
-        }
-
-        if(!pipeline.start())
+        if(!start_pipeline(pipeline))
         {
             return false;
         }
@@ -444,14 +327,9 @@ namespace
     }
     bool test_resume_while_playing_fails()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
-        {
-            return false;
-        }
-
-        if(!pipeline.start())
+        if(!start_pipeline(pipeline))
         {
             return false;
         }
@@ -476,16 +354,10 @@ namespace
     }
     bool test_stop_while_paused_ends_stopped()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "stop while paused: start failed\n";
             return false;
         }
 
@@ -517,119 +389,15 @@ namespace
             "stop while paused");
     }
 
-    class TestAudioOutput : public AudioOutput
-    {
-    public:
-        bool open(int sample_rate, int channels) override
-        {
-            opened_ = sample_rate > 0 && channels > 0;
-            return opened_;
-        }
-
-        bool write(const AudioBuffer&) override
-        {
-            return opened_ && !stop_requested_;
-        }
-
-        double clock_seconds() const override
-        {
-            return 0.0;
-        }
-
-        bool clock_started() const override
-        {
-            return opened_;
-        }
-
-        void request_stop() override
-        {
-            stop_requested_ = true;
-        }
-
-        void close(AudioCloseMode) override
-        {
-            opened_ = false;
-        }
-
-        void pause() override
-        {
-        }
-
-        void resume() override
-        {
-        }
-
-        void reset_for_seek() override
-        {
-        }
-
-
-        bool set_volume(double volume) override
-        {
-            if(!std::isfinite(volume) ||
-            volume < 0.0 ||
-            volume > 1.0)
-            {
-                return false;
-            }
-
-            volume_ = volume;
-            return true;
-        }
-
-        void set_muted(bool muted) override
-        {
-            muted_ = muted;
-        }
-
-        double volume() const override
-        {
-            return volume_;
-        }
-
-        bool muted() const override
-        {
-            return muted_;
-        }
-
-
-    private:
-        bool opened_ = false;
-        bool stop_requested_ = false;
-        double volume_ = 1.0;
-        bool muted_ = false;
-    };
-    class FailingVideoOutput : public VideoOutput
-    {
-    public:
-        bool open(int, int) override
-        {
-            return true;
-        }
-
-        bool render(const AVFrame&) override
-        {
-            return false;
-        }
-
-        void close() override
-        {
-        }
-    };
     bool test_video_output_failure_transitions_to_error()
     {
         MediaPipeline pipeline(
-            std::make_unique<TestAudioOutput>(),
-            std::make_unique<FailingVideoOutput>());
+            std::make_unique<miniav::test::TestAudioOutput>(),
+            std::make_unique<miniav::test::TestVideoOutput>(
+                miniav::test::TestVideoOutputOptions{false, true}));
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "video output failure: start failed\n";
             return false;
         }
 
@@ -666,125 +434,14 @@ namespace
         return true;
     }
 
-    class FailingAudioOutput : public AudioOutput
-    {
-    public:
-        bool open(int sample_rate, int channels) override
-        {
-            opened_ = sample_rate > 0 && channels > 0;
-            return opened_;
-        }
-
-        bool write(const AudioBuffer&) override
-        {
-            // 模拟真实 AudioOutput 写入失败。
-            return false;
-        }
-
-        double clock_seconds() const override
-        {
-            return 0.0;
-        }
-
-        bool clock_started() const override
-        {
-            return opened_;
-        }
-
-        void request_stop() override
-        {
-            stop_requested_ = true;
-        }
-
-        void close(AudioCloseMode) override
-        {
-            opened_ = false;
-        }
-
-        void pause() override
-        {
-        }
-
-        void resume() override
-        {
-        }
-
-        void reset_for_seek() override
-        {
-        }
-
-        bool set_volume(double volume) override
-        {
-            if(!std::isfinite(volume) ||
-            volume < 0.0 ||
-            volume > 1.0)
-            {
-                return false;
-            }
-
-            volume_ = volume;
-            return true;
-        }
-
-        void set_muted(bool muted) override
-        {
-            muted_ = muted;
-        }
-
-        double volume() const override
-        {
-            return volume_;
-        }
-
-        bool muted() const override
-        {
-            return muted_;
-        }
-
-
-    private:
-        bool opened_ = false;
-        bool stop_requested_ = false;
-        double volume_ = 1.0;
-        bool muted_ = false;
-    };
-
-    class TestVideoOutput : public VideoOutput
-    {
-    public:
-        bool open(int width, int height) override
-        {
-            opened_ = width > 0 && height > 0;
-            return opened_;
-        }
-
-        bool render(const AVFrame&) override
-        {
-            return opened_;
-        }
-
-        void close() override
-        {
-            opened_ = false;
-        }
-
-    private:
-        bool opened_ = false;
-    };
-
     bool test_audio_output_failure_transitions_to_error()
     {
         MediaPipeline pipeline(
-    std::make_unique<FailingAudioOutput>(),
-    std::make_unique<TestVideoOutput>());
-        if(!prepare_pipeline(pipeline))
+            std::make_unique<miniav::test::TestAudioOutput>(
+                miniav::test::TestAudioOutputOptions{false, true}),
+            std::make_unique<miniav::test::TestVideoOutput>());
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "audio output failure: start failed\n";
             return false;
         }
 
@@ -823,42 +480,33 @@ namespace
     bool test_error_is_not_overwritten_by_stop()
     {
         MediaPipeline pipeline(
-            std::make_unique<TestAudioOutput>(),
-            std::make_unique<FailingVideoOutput>());
+            std::make_unique<miniav::test::TestAudioOutput>(),
+            std::make_unique<miniav::test::TestVideoOutput>(
+                miniav::test::TestVideoOutputOptions{false, true}));
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr << "error vs stop: start failed\n";
             return false;
         }
 
         // 等待 VideoRender 真正执行 report_error()。
         //
-        // 不能只等待 FailingVideoOutput::render() 被调用，
+        // 不能只等待 TestVideoOutput::render() 被调用，
         // 因为 render() 返回 false 后，MediaPipeline 才会调用 report_error()。
         constexpr auto timeout = std::chrono::seconds(2);
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + timeout;
-
-        while(pipeline.error_message().empty())
+        if(!miniav::test::wait_until(
+               [&pipeline]()
+               {
+                   return !pipeline.error_message().empty();
+               },
+               timeout))
         {
-            if(std::chrono::steady_clock::now() >= deadline)
-            {
-                std::cerr
-                    << "error vs stop: timeout waiting for injected error\n";
+            std::cerr
+                << "error vs stop: timeout waiting for injected error\n";
 
-                pipeline.stop();
-                return false;
-            }
-
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(1));
+            pipeline.stop();
+            return false;
         }
 
         // 到这里已经可以确定：
@@ -919,12 +567,7 @@ namespace
     }
     bool test_seek_before_start_fails()
     {
-        MediaPipeline pipeline;
-
-        if(!prepare_pipeline(pipeline))
-        {
-            return false;
-        }
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
         if(pipeline.seek(5.0))
         {
@@ -935,22 +578,15 @@ namespace
 
         return expect_state(
             pipeline,
-            PlayerState::Ready,
+            PlayerState::Idle,
             "seek before start");
     }
     bool test_negative_seek_fails()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr
-                << "negative seek: start failed\n";
             return false;
         }
 
@@ -976,17 +612,10 @@ namespace
     }
     bool test_seek_while_paused_returns_to_paused()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr
-                << "seek while paused: start failed\n";
             return false;
         }
 
@@ -1015,22 +644,18 @@ namespace
         constexpr auto timeout =
             std::chrono::seconds(2);
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + timeout;
-
-        while(pipeline.state() == PlayerState::Seeking)
+        if(!miniav::test::wait_until(
+               [&pipeline]()
+               {
+                   return pipeline.state() != PlayerState::Seeking;
+               },
+               timeout))
         {
-            if(std::chrono::steady_clock::now() >= deadline)
-            {
-                std::cerr
-                    << "seek while paused: timeout waiting for seek\n";
+            std::cerr
+                << "seek while paused: timeout waiting for seek\n";
 
-                pipeline.stop();
-                return false;
-            }
-
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(1));
+            pipeline.stop();
+            return false;
         }
 
         if(!expect_state(
@@ -1067,17 +692,10 @@ namespace
     }
     bool test_rapid_repeated_seek_succeeds()
     {
-        MediaPipeline pipeline;
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
-        if(!prepare_pipeline(pipeline))
+        if(!start_pipeline(pipeline))
         {
-            return false;
-        }
-
-        if(!pipeline.start())
-        {
-            std::cerr
-                << "rapid seek: start failed\n";
             return false;
         }
 
@@ -1117,22 +735,18 @@ namespace
         constexpr auto timeout =
             std::chrono::seconds(2);
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + timeout;
-
-        while(pipeline.state() == PlayerState::Seeking)
+        if(!miniav::test::wait_until(
+               [&pipeline]()
+               {
+                   return pipeline.state() != PlayerState::Seeking;
+               },
+               timeout))
         {
-            if(std::chrono::steady_clock::now() >= deadline)
-            {
-                std::cerr
-                    << "rapid seek: timeout waiting for seek\n";
+            std::cerr
+                << "rapid seek: timeout waiting for seek\n";
 
-                pipeline.stop();
-                return false;
-            }
-
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(1));
+            pipeline.stop();
+            return false;
         }
 
         if(!expect_state(
@@ -1150,35 +764,28 @@ namespace
 
 int main()
 {
-    if(!test_initial_state_is_idle() ||
-        !test_start_before_open_fails() ||
-        !test_prepare_before_open_fails() ||
-        !test_wait_before_start_fails() ||
-        !test_open_transitions_to_opened() ||
-        !test_repeated_open_fails() ||
-        !test_prepare_transitions_to_ready() ||
-        !test_start_transitions_to_playing() ||
-        !test_repeated_start_fails() ||
-        !test_stop_transitions_to_stopped() ||
-        !test_repeated_stop_succeeds() ||
-        !test_wait_transitions_to_completed() ||
-        !test_stop_while_waiting_ends_stopped() ||
-        !test_pause_resume_transitions() ||
-        !test_repeated_pause_fails() ||
-        !test_resume_while_playing_fails() ||
-        !test_stop_while_paused_ends_stopped() ||
-        !test_video_output_failure_transitions_to_error() ||
-        !test_audio_output_failure_transitions_to_error() ||
-        !test_error_is_not_overwritten_by_stop() ||
-        !test_seek_before_start_fails() ||
-        !test_negative_seek_fails() ||
-        !test_seek_while_paused_returns_to_paused() ||
-        !test_rapid_repeated_seek_succeeds() )
-        {
-            return 1;
-        }
+    const miniav::test::TestCase tests[] = {
+        {"initial state is Idle", test_initial_state_is_idle},
+        {"empty path becomes Error", test_empty_path_transitions_to_error},
+        {"wait before start fails", test_wait_before_start_fails},
+        {"start transitions to Playing", test_start_transitions_to_playing},
+        {"repeated start fails", test_repeated_start_fails},
+        {"stop transitions to Stopped", test_stop_transitions_to_stopped},
+        {"repeated stop succeeds", test_repeated_stop_succeeds},
+        {"wait transitions to Completed", test_wait_transitions_to_completed},
+        {"stop while waiting ends Stopped", test_stop_while_waiting_ends_stopped},
+        {"pause and resume transitions", test_pause_resume_transitions},
+        {"repeated pause fails", test_repeated_pause_fails},
+        {"resume while playing fails", test_resume_while_playing_fails},
+        {"stop while paused ends Stopped", test_stop_while_paused_ends_stopped},
+        {"video output failure becomes Error", test_video_output_failure_transitions_to_error},
+        {"audio output failure becomes Error", test_audio_output_failure_transitions_to_error},
+        {"stop preserves existing Error", test_error_is_not_overwritten_by_stop},
+        {"seek before start fails", test_seek_before_start_fails},
+        {"negative seek fails", test_negative_seek_fails},
+        {"seek while paused returns Paused", test_seek_while_paused_returns_to_paused},
+        {"rapid repeated seek succeeds", test_rapid_repeated_seek_succeeds}
+    };
 
-    std::cout << "player state checks passed\n";
-
-    return 0;
+    return miniav::test::run_test_cases("player state", tests);
 }

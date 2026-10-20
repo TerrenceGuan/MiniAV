@@ -32,6 +32,8 @@ bool SdlAudioOutput::open(int sample_rate, int channels)
         return false;
     }
 
+    std::lock_guard<std::mutex> lock(mutex_);
+
     if(device_id_ != 0)  //检验是否重复打开同一设备
     {
         return sample_rate == sample_rate_ && channels == channels_;
@@ -119,6 +121,8 @@ bool SdlAudioOutput::open(int sample_rate, int channels)
     total_submitted_samples_ = 0;
     write_count_ = 0;
     frozen_clock_seconds_ = 0.0;
+    clock_generation_ = 0;
+    paused_ = false;
 
     const std::uint64_t bytesPerSecond =
         static_cast<std::uint64_t>(sample_rate_) *
@@ -373,6 +377,7 @@ void SdlAudioOutput::close(AudioCloseMode mode)
             }
 
             SDL_PauseAudioDevice(device_id_, 1);
+            paused_ = true;
 
             SDL_CloseAudioDevice(device_id_);
 
@@ -391,10 +396,13 @@ void SdlAudioOutput::close(AudioCloseMode mode)
         audio_subsystem_initialized_ = false;
     }
 
-    sample_rate_ = 0;
-    channels_ = 0;
-    max_queued_bytes_ = 0;
-    device_samples_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sample_rate_ = 0;
+        channels_ = 0;
+        max_queued_bytes_ = 0;
+        device_samples_ = 0;
+    }
 }
 
 bool SdlAudioOutput::validate_buffer(const AudioBuffer& buffer) const
@@ -425,11 +433,16 @@ void SdlAudioOutput::request_stop()
     stop_requested_.store(true, std::memory_order_relaxed);
 }
 
-double SdlAudioOutput::clock_seconds() const
+AudioClockSnapshot SdlAudioOutput::clock_snapshot() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    return calculate_clock_seconds_locked();
+    AudioClockSnapshot snapshot;
+    snapshot.elapsed_seconds = calculate_clock_seconds_locked();
+    snapshot.generation = clock_generation_;
+    snapshot.valid = total_submitted_samples_ > 0;
+    snapshot.paused = paused_;
+    return snapshot;
 }
 
 double SdlAudioOutput::calculate_clock_seconds_locked() const
@@ -457,13 +470,6 @@ double SdlAudioOutput::calculate_clock_seconds_locked() const
 }
 
 
-bool SdlAudioOutput::clock_started() const
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return total_submitted_samples_ > 0;
-}
-
 void SdlAudioOutput::pause()
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -474,6 +480,7 @@ void SdlAudioOutput::pause()
     }
 
     SDL_PauseAudioDevice(device_id_, 1);
+    paused_ = true;
 
     LOG_INFO("SDL audio device paused");
 }
@@ -488,11 +495,12 @@ void SdlAudioOutput::resume()
     }
 
     SDL_PauseAudioDevice(device_id_, 0);
+    paused_ = false;
 
     LOG_INFO("SDL audio device resumed");
 }
 
-void SdlAudioOutput::reset_for_seek()
+void SdlAudioOutput::reset_for_seek(std::uint64_t generation)
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -503,8 +511,11 @@ void SdlAudioOutput::reset_for_seek()
 
     total_submitted_samples_ = 0;
     frozen_clock_seconds_ = 0.0;
+    clock_generation_ = generation;
 
-    LOG_INFO("SDL audio output reset for seek");
+    LOG_INFO(
+        "SDL audio output reset for generation " +
+        std::to_string(generation));
 }
 
 

@@ -60,6 +60,8 @@ MediaPipeline::MediaPipeline(std::unique_ptr<AudioOutput> audio_output,std::uniq
         &audio_packet_queue_,
         kGlobalPacketHighBytes,
         kGlobalPacketLowBytes),
+      video_decoder_("VideoDecoder"),
+      audio_decoder_("AudioDecoder"),
       audio_queue_(
         kAudioPcmMaxItems,
         kAudioPcmHighBytes,
@@ -91,20 +93,20 @@ MediaPipeline::~MediaPipeline()
     }
 }
 
-bool MediaPipeline::open(const std::string& filename)
+bool MediaPipeline::start(const std::string& filename)
 {
-    if(!transition_state(PlayerState::Idle, PlayerState::Opening))
+    if(state() != PlayerState::Idle)
     {
-        LOG_ERROR("open() called in invalid state");
+        LOG_ERROR("start() called in invalid state");
         return false;
     }
 
-    LOG_INFO("MediaPipeline open");
+    reset_exit_state();
+    LOG_INFO("MediaPipeline start");
 
     if(!reader_.open(filename))
     {
-        transition_state(PlayerState::Opening, PlayerState::Error);
-        return false;
+        return fail_start("failed to open media: " + filename);
     }
 
     const int video_stream_index = reader_.get_video_stream_index();
@@ -158,65 +160,34 @@ bool MediaPipeline::open(const std::string& filename)
 
     dispatcher_.set_stream_index(video_stream_index, audio_stream_index);
 
-    reader_.set_packet_sink(&dispatcher_);
-
-    return transition_state(PlayerState::Opening,PlayerState::Opened);
-}
-MediaInfo MediaPipeline::media_info() const
-{
-    return media_info_;
-}
-
-bool MediaPipeline::prepare_decoder()
-{
-    if(!transition_state(PlayerState::Opened,PlayerState::Preparing))
-    {
-        LOG_ERROR("prepare_decoder() called in invalid state");
-        return false;
-    }
-
     if(has_video_ &&
        video_decoder_.open(reader_.get_video_codec_parameters()) !=
            DecoderStatus::Ok)
     {
-        transition_state(PlayerState::Preparing, PlayerState::Error);
-        return false;
+        return fail_start("failed to initialize video decoder");
     }
 
     if(has_audio_ &&
        audio_decoder_.open(reader_.get_audio_codec_parameters()) !=
            DecoderStatus::Ok)
     {
-        transition_state(PlayerState::Preparing, PlayerState::Error);
-        return false;
+        return fail_start("failed to initialize audio decoder");
     }
 
     if(!has_video_ && !has_audio_)
     {
-        LOG_ERROR("Media contains neither a supported video nor audio stream");
-        transition_state(PlayerState::Preparing, PlayerState::Error);
-        return false;
+        return fail_start(
+            "media contains neither a supported video nor audio stream");
     }
 
-    return transition_state(PlayerState::Preparing,PlayerState::Ready);
-}
-
-bool MediaPipeline::start()
-{
-
-    if(!transition_state(PlayerState::Ready, PlayerState::Playing))
+    if(!transition_state(PlayerState::Idle, PlayerState::Playing))
     {
-        LOG_ERROR("start() called in invalid state");
         return false;
     }
-
-    LOG_INFO("Pipeline start");
 
     running_.store(true);
 
     demuxEof_.store(false);
-
-    reset_exit_state();
 
     video_dropped_frames_.store(0, std::memory_order_relaxed);
     video_peak_consecutive_drops_.store(0, std::memory_order_relaxed);
@@ -282,6 +253,11 @@ bool MediaPipeline::start()
     }
 
     return true;
+}
+
+MediaInfo MediaPipeline::media_info() const
+{
+    return media_info_;
 }
 
 

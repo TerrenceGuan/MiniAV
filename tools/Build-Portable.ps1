@@ -159,7 +159,7 @@ try
     & $cmake @configureCommand
     if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & $cmake --build $buildPath --target miniav_gui_prototype player_controller_test
+    & $cmake --build $buildPath --target miniav_gui_prototype player_session_test
     if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally
@@ -297,11 +297,11 @@ try
 
     try
     {
-        & (Join-Path $buildPath "player_controller_test.exe")
+        & (Join-Path $buildPath "player_session_test.exe")
 
         if($LASTEXITCODE -ne 0)
         {
-            throw "Portable controller test failed with exit code $LASTEXITCODE"
+            throw "Portable session test failed with exit code $LASTEXITCODE"
         }
     }
     finally

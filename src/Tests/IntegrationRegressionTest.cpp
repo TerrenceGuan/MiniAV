@@ -1,4 +1,6 @@
 #include "Pipeline/MediaPipeline.h"
+#include "Tests/Support/TestRunner.h"
+#include "Tests/Support/TestWait.h"
 
 #include <chrono>
 #include <iostream>
@@ -11,29 +13,20 @@ using namespace std::chrono_literals;
 
 constexpr const char* kTestMediaPath = "samples/BeatTest.mp4";
 
-bool prepare_pipeline(MediaPipeline& pipeline, const char* test_name)
+// Scope: real decoder and SDL output regression paths. State-table and
+// command-queue edge cases are covered by the narrower suites.
+
+bool start_pipeline(MediaPipeline& pipeline, const char* test_name)
 {
-    if(!pipeline.open(kTestMediaPath))
+    if(!pipeline.start(kTestMediaPath))
     {
-        std::cerr << test_name << ": open failed\n";
+        std::cerr << test_name << ": start failed\n";
         return false;
     }
 
-    if(pipeline.state() != PlayerState::Opened)
+    if(pipeline.state() != PlayerState::Playing)
     {
-        std::cerr << test_name << ": expected Opened after open\n";
-        return false;
-    }
-
-    if(!pipeline.prepare_decoder())
-    {
-        std::cerr << test_name << ": prepare_decoder failed\n";
-        return false;
-    }
-
-    if(pipeline.state() != PlayerState::Ready)
-    {
-        std::cerr << test_name << ": expected Ready after prepare\n";
+        std::cerr << test_name << ": expected Playing after start\n";
         return false;
     }
 
@@ -103,22 +96,20 @@ bool wait_for_seek_to_finish(
 {
     constexpr auto timeout = 3s;
 
-    const auto deadline =
-        std::chrono::steady_clock::now() + timeout;
-
-    while(pipeline.state() == PlayerState::Seeking)
+    if(!miniav::test::wait_until(
+           [&pipeline]()
+           {
+               return pipeline.state() != PlayerState::Seeking;
+           },
+           timeout,
+           1ms))
     {
-        if(std::chrono::steady_clock::now() >= deadline)
-        {
-            std::cerr
-                << test_name
-                << ": timeout waiting for seek\n";
+        std::cerr
+            << test_name
+            << ": timeout waiting for seek\n";
 
-            pipeline.stop();
-            return false;
-        }
-
-        std::this_thread::sleep_for(1ms);
+        pipeline.stop();
+        return false;
     }
 
     if(pipeline.state() != expected_state)
@@ -147,16 +138,10 @@ bool test_normal_playback_reaches_eof()
     constexpr const char* kName =
         "normal playback reaches EOF";
 
-    std::cout << "[ RUN      ] " << kName << '\n';
 
     MediaPipeline pipeline;
 
-    if(!prepare_pipeline(pipeline, kName))
-    {
-        return false;
-    }
-
-    if(!pipeline.start())
+    if(!start_pipeline(pipeline, kName))
     {
         std::cerr << kName << ": start failed\n";
         return false;
@@ -177,7 +162,6 @@ bool test_normal_playback_reaches_eof()
         return false;
     }
 
-    std::cout << "[       OK ] " << kName << '\n';
     return true;
 }
 
@@ -192,16 +176,10 @@ bool test_seek_then_reaches_eof()
     constexpr const char* kName =
         "seek then reaches EOF";
 
-    std::cout << "[ RUN      ] " << kName << '\n';
 
     MediaPipeline pipeline;
 
-    if(!prepare_pipeline(pipeline, kName))
-    {
-        return false;
-    }
-
-    if(!pipeline.start())
+    if(!start_pipeline(pipeline, kName))
     {
         std::cerr << kName << ": start failed\n";
         return false;
@@ -243,7 +221,6 @@ bool test_seek_then_reaches_eof()
         return false;
     }
 
-    std::cout << "[       OK ] " << kName << '\n';
     return true;
 }
 
@@ -258,16 +235,10 @@ bool test_paused_seek_resume_reaches_eof()
     constexpr const char* kName =
         "paused seek resume reaches EOF";
 
-    std::cout << "[ RUN      ] " << kName << '\n';
 
     MediaPipeline pipeline;
 
-    if(!prepare_pipeline(pipeline, kName))
-    {
-        return false;
-    }
-
-    if(!pipeline.start())
+    if(!start_pipeline(pipeline, kName))
     {
         std::cerr << kName << ": start failed\n";
         return false;
@@ -365,7 +336,6 @@ bool test_paused_seek_resume_reaches_eof()
         return false;
     }
 
-    std::cout << "[       OK ] " << kName << '\n';
     return true;
 }
 
@@ -381,16 +351,10 @@ bool test_rapid_seek_then_reaches_eof()
     constexpr const char* kName =
         "rapid seek then reaches EOF";
 
-    std::cout << "[ RUN      ] " << kName << '\n';
 
     MediaPipeline pipeline;
 
-    if(!prepare_pipeline(pipeline, kName))
-    {
-        return false;
-    }
-
-    if(!pipeline.start())
+    if(!start_pipeline(pipeline, kName))
     {
         std::cerr << kName << ": start failed\n";
         return false;
@@ -433,7 +397,6 @@ bool test_rapid_seek_then_reaches_eof()
         return false;
     }
 
-    std::cout << "[       OK ] " << kName << '\n';
     return true;
 }
 
@@ -445,16 +408,10 @@ bool test_stop_while_playing()
     constexpr const char* kName =
         "stop while playing";
 
-    std::cout << "[ RUN      ] " << kName << '\n';
 
     MediaPipeline pipeline;
 
-    if(!prepare_pipeline(pipeline, kName))
-    {
-        return false;
-    }
-
-    if(!pipeline.start())
+    if(!start_pipeline(pipeline, kName))
     {
         std::cerr << kName << ": start failed\n";
         return false;
@@ -477,7 +434,6 @@ bool test_stop_while_playing()
         return false;
     }
 
-    std::cout << "[       OK ] " << kName << '\n';
     return true;
 }
 
@@ -492,16 +448,10 @@ bool test_stop_while_paused()
     constexpr const char* kName =
         "stop while paused";
 
-    std::cout << "[ RUN      ] " << kName << '\n';
 
     MediaPipeline pipeline;
 
-    if(!prepare_pipeline(pipeline, kName))
-    {
-        return false;
-    }
-
-    if(!pipeline.start())
+    if(!start_pipeline(pipeline, kName))
     {
         std::cerr << kName << ": start failed\n";
         return false;
@@ -538,7 +488,6 @@ bool test_stop_while_paused()
         return false;
     }
 
-    std::cout << "[       OK ] " << kName << '\n';
     return true;
 }
 
@@ -546,18 +495,14 @@ bool test_stop_while_paused()
 
 int main()
 {
-    if(!test_normal_playback_reaches_eof() ||
-       !test_seek_then_reaches_eof() ||
-       !test_paused_seek_resume_reaches_eof() ||
-       !test_rapid_seek_then_reaches_eof() ||
-       !test_stop_while_playing() ||
-       !test_stop_while_paused())
-    {
-        std::cerr << "Integration regression tests failed\n";
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"normal playback reaches EOF", test_normal_playback_reaches_eof},
+        {"seek then reaches EOF", test_seek_then_reaches_eof},
+        {"paused seek resume reaches EOF", test_paused_seek_resume_reaches_eof},
+        {"rapid seek then reaches EOF", test_rapid_seek_then_reaches_eof},
+        {"stop while playing", test_stop_while_playing},
+        {"stop while paused", test_stop_while_paused}
+    };
 
-    std::cout << "Integration regression tests passed\n";
-
-    return 0;
+    return miniav::test::run_test_cases("integration regression", tests);
 }

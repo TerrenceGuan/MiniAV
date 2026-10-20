@@ -4,10 +4,6 @@
 enum class PlayerState
 {
     Idle,
-    Opening,
-    Opened,
-    Preparing,
-    Ready,
     Playing,
     Paused,
     Seeking,

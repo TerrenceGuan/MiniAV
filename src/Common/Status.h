@@ -33,13 +33,3 @@ enum class DecodeResult
     // 解码过程中发生错误
     Error
 };
-
-enum class DemuxResult
-{
-    //End of File
-    Eof,
-    //主动停止（例如用户暂停、退出或 Seek 操作）
-    Stopped,
-    //发生错误
-    Error
-};

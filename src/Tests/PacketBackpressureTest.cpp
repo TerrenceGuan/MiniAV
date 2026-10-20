@@ -1,9 +1,11 @@
 
 #include "Pipeline/PacketDispatcher.h"
+#include "Tests/Support/TestRunner.h"
 
 #include <libavcodec/packet.h>
 
 #include <chrono>
+#include <cstdint>
 #include <future>
 #include <iostream>
 
@@ -50,7 +52,7 @@ bool dispatch(
         return false;
     }
 
-    dispatcher.on_packet(std::move(packet));
+    dispatcher.dispatch(std::move(packet));
 
     return true;
 }
@@ -58,9 +60,10 @@ bool dispatch(
 bool pop_packet(PacketQueue& queue)
 {
     AVPacketPtr packet;
+    std::uint64_t generation = 0;
 
     const QueuePopResult result =
-        queue.pop(packet);
+        queue.pop(packet, generation);
 
     return result == QueuePopResult::Item &&
            packet != nullptr;
@@ -83,7 +86,7 @@ bool test_packet_byte_accounting()
         return false;
     }
 
-    if(queue.push(std::move(packet1)) !=
+    if(queue.push(std::move(packet1), 0) !=
        QueuePushResult::Pushed)
     {
         std::cerr
@@ -91,7 +94,7 @@ bool test_packet_byte_accounting()
         return false;
     }
 
-    if(queue.push(std::move(packet2)) !=
+    if(queue.push(std::move(packet2), 0) !=
        QueuePushResult::Pushed)
     {
         std::cerr
@@ -116,8 +119,9 @@ bool test_packet_byte_accounting()
     }
 
     AVPacketPtr consumed;
+    std::uint64_t generation = 0;
 
-    if(queue.pop(consumed) != QueuePopResult::Item ||
+    if(queue.pop(consumed, generation) != QueuePopResult::Item ||
        !consumed)
     {
         std::cerr
@@ -131,168 +135,6 @@ bool test_packet_byte_accounting()
             << "packet byte accounting: expected 300 bytes after pop, got "
             << queue.buffered_bytes()
             << '\n';
-        return false;
-    }
-
-    return true;
-}
-
-bool test_clear_resets_byte_accounting()
-{
-    PacketQueue queue(
-        100,
-        1000,
-        500);
-
-    auto packet1 = make_test_packet(0, 250);
-    auto packet2 = make_test_packet(0, 350);
-
-    if(!packet1 || !packet2)
-    {
-        std::cerr
-            << "clear resets bytes: failed to create packets\n";
-        return false;
-    }
-
-    if(queue.push(std::move(packet1)) !=
-           QueuePushResult::Pushed ||
-       queue.push(std::move(packet2)) !=
-           QueuePushResult::Pushed)
-    {
-        std::cerr
-            << "clear resets bytes: push failed\n";
-        return false;
-    }
-
-    if(queue.buffered_bytes() != 600)
-    {
-        std::cerr
-            << "clear resets bytes: unexpected byte count before clear\n";
-        return false;
-    }
-
-    queue.clear();
-
-    if(!queue.empty())
-    {
-        std::cerr
-            << "clear resets bytes: queue not empty\n";
-        return false;
-    }
-
-    if(queue.buffered_bytes() != 0)
-    {
-        std::cerr
-            << "clear resets bytes: byte count not reset\n";
-        return false;
-    }
-
-    return true;
-}
-
-bool test_cancel_resets_byte_accounting()
-{
-    PacketQueue queue(
-        100,
-        1000,
-        500);
-
-    auto packet = make_test_packet(0, 400);
-
-    if(!packet)
-    {
-        std::cerr
-            << "cancel resets bytes: failed to create packet\n";
-        return false;
-    }
-
-    if(queue.push(std::move(packet)) !=
-       QueuePushResult::Pushed)
-    {
-        std::cerr
-            << "cancel resets bytes: push failed\n";
-        return false;
-    }
-
-    queue.cancel();
-
-    if(queue.buffered_bytes() != 0)
-    {
-        std::cerr
-            << "cancel resets bytes: byte count not reset\n";
-        return false;
-    }
-
-    AVPacketPtr consumed;
-
-    if(queue.pop(consumed) !=
-       QueuePopResult::Cancelled)
-    {
-        std::cerr
-            << "cancel resets bytes: pop did not report cancelled\n";
-        return false;
-    }
-
-    if(consumed)
-    {
-        std::cerr
-            << "cancel resets bytes: stale packet returned\n";
-        return false;
-    }
-
-    return true;
-}
-
-bool test_finish_drains_existing_packets()
-{
-    PacketQueue queue(
-        100,
-        1000,
-        500);
-
-    auto packet = make_test_packet(0, 300);
-
-    if(!packet)
-    {
-        std::cerr
-            << "finish drains: failed to create packet\n";
-        return false;
-    }
-
-    if(queue.push(std::move(packet)) !=
-       QueuePushResult::Pushed)
-    {
-        std::cerr
-            << "finish drains: push failed\n";
-        return false;
-    }
-
-    queue.finish();
-
-    AVPacketPtr consumed;
-
-    if(queue.pop(consumed) != QueuePopResult::Item ||
-       !consumed)
-    {
-        std::cerr
-            << "finish drains: queued packet was not drained\n";
-        return false;
-    }
-
-    if(queue.buffered_bytes() != 0)
-    {
-        std::cerr
-            << "finish drains: bytes not reduced after draining\n";
-        return false;
-    }
-
-    AVPacketPtr drained_packet;
-
-    if(queue.pop(drained_packet) !=
-       QueuePopResult::Drained)
-    {
-        std::cerr
-            << "finish drains: queue did not report drained\n";
         return false;
     }
 
@@ -316,7 +158,7 @@ bool test_byte_watermarks()
         return false;
     }
 
-    if(queue.push(std::move(packet1)) !=
+    if(queue.push(std::move(packet1), 0) !=
        QueuePushResult::Pushed)
     {
         std::cerr
@@ -331,7 +173,7 @@ bool test_byte_watermarks()
         return false;
     }
 
-    if(queue.push(std::move(packet2)) !=
+    if(queue.push(std::move(packet2), 0) !=
        QueuePushResult::Pushed)
     {
         std::cerr
@@ -380,9 +222,9 @@ bool test_item_limit_remains_as_fallback()
         return false;
     }
 
-    if(queue.push(std::move(packet1)) !=
+    if(queue.push(std::move(packet1), 0) !=
            QueuePushResult::Pushed ||
-       queue.push(std::move(packet2)) !=
+       queue.push(std::move(packet2), 0) !=
            QueuePushResult::Pushed)
     {
         std::cerr
@@ -1198,7 +1040,7 @@ bool test_interrupt_releases_backpressure()
     }
 
     // dispatch() 本身只能表示测试 packet 是否成功创建并调用了
-    // on_packet()，不能表示 packet 最终是否进入队列。
+    // dispatch()，不能表示 packet 最终是否进入队列。
     blocked_dispatch.get();
 
     if(video_queue.buffered_bytes() != video_bytes_before)
@@ -1244,88 +1086,21 @@ bool test_dispatcher_callback_lifetime()
 
 int main()
 {
-    if(!test_packet_byte_accounting())
-    {
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"packet byte accounting", test_packet_byte_accounting},
+        {"byte watermarks", test_byte_watermarks},
+        {"item limit fallback", test_item_limit_remains_as_fallback},
+        {"item fallback backpressure", test_item_fallback_holds_backpressure},
+        {"single stream high watermark", test_single_stream_high_does_not_immediately_block},
+        {"combined high watermark", test_combined_high_watermark_enters_backpressure},
+        {"watermark hysteresis", test_hysteresis_requires_low_watermarks},
+        {"global high watermark", test_global_high_watermark_enters_backpressure},
+        {"sparse stream global budget", test_sparse_stream_starved_by_global_budget},
+        {"dominant stream global budget", test_dominant_stream_still_blocked_by_global_budget},
+        {"stop interrupts backpressure", test_stop_interrupts_backpressure},
+        {"interrupt releases backpressure", test_interrupt_releases_backpressure},
+        {"dispatcher callback lifetime", test_dispatcher_callback_lifetime}
+    };
 
-    if(!test_clear_resets_byte_accounting())
-    {
-        return 1;
-    }
-
-    if(!test_cancel_resets_byte_accounting())
-    {
-        return 1;
-    }
-
-    if(!test_finish_drains_existing_packets())
-    {
-        return 1;
-    }
-
-    if(!test_byte_watermarks())
-    {
-        return 1;
-    }
-
-    if(!test_item_limit_remains_as_fallback())
-    {
-        return 1;
-    }
-
-    if(!test_item_fallback_holds_backpressure())
-    {
-        return 1;
-    }
-
-    if(!test_single_stream_high_does_not_immediately_block())
-    {
-        return 1;
-    }
-
-    if(!test_combined_high_watermark_enters_backpressure())
-    {
-        return 1;
-    }
-
-    if(!test_hysteresis_requires_low_watermarks())
-    {
-        return 1;
-    }
-
-    if(!test_global_high_watermark_enters_backpressure())
-    {
-        return 1;
-    }
-
-    if(!test_sparse_stream_starved_by_global_budget())
-    {
-        return 1;
-    }
-
-    if(!test_dominant_stream_still_blocked_by_global_budget())
-    {
-        return 1;
-    }
-
-    if(!test_stop_interrupts_backpressure())
-    {
-        return 1;
-    }
-
-    if(!test_interrupt_releases_backpressure())
-    {
-        return 1;
-    }
-
-    if(!test_dispatcher_callback_lifetime())
-    {
-        return 1;
-    }
-
-    std::cout
-        << "Packet backpressure tests passed\n";
-
-    return 0;
+    return miniav::test::run_test_cases("packet backpressure", tests);
 }

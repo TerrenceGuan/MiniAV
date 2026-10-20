@@ -2,8 +2,7 @@
 
 #include "Audio/AudioOutput.h"
 #include "Video/VideoOutput.h"
-#include "Decoder/AudioDecoder.h"
-#include "Decoder/VideoDecoder.h"
+#include "Decoder/FfmpegDecoder.h"
 #include "Media/MediaReader.h"
 #include "Pipeline/PacketDispatcher.h"
 #include "Queue/FrameQueue.h"
@@ -79,11 +78,7 @@ public:
 
     ~MediaPipeline();
 
-    bool open(const std::string& filename);
-
-    bool prepare_decoder();
-
-    bool start();
+    bool start(const std::string& filename);
 
     bool wait();
     bool stop();
@@ -95,10 +90,6 @@ public:
     bool set_volume(double volume);
     void set_muted(bool muted);
 
-    double volume() const;
-    bool muted() const;
-
-    double audio_clock_seconds() const;
     std::optional<double> duration_seconds() const;
     MediaInfo media_info() const;
     PlayerState state() const;
@@ -110,8 +101,11 @@ public:
     PipelineMetricsSnapshot metrics_snapshot() const;
     void log_cache_metrics(const char* reason);
 
+    bool ready_to_finalize() const;
+
     double position_seconds() const;
 private:
+    AudioClockSnapshot current_audio_clock() const;
     void clear_pipeline_for_seek();
     bool handle_pending_seek();
 
@@ -120,6 +114,7 @@ private:
     void join_threads();
 
     void report_error(const std::string& source, const std::string& message);
+    bool fail_start(const std::string& message);
     void record_worker_exit(WorkerKind worker, WorkerExitReason reason);
     void reset_exit_state();
     PipelineExitReason aggregate_exit_reason() const;
@@ -144,12 +139,11 @@ private:
 
     PacketDispatcher dispatcher_;
 
-    VideoDecoder video_decoder_;
-    AudioDecoder audio_decoder_;
+    FfmpegDecoder video_decoder_;
+    FfmpegDecoder audio_decoder_;
 
     AudioResampler audio_resampler_;
 
-    PlaybackClock audio_clock_;
     PlaybackClock video_clock_;
 
     AudioQueue audio_queue_;
@@ -191,8 +185,9 @@ private:
     mutable std::mutex exit_mutex_;
     mutable std::mutex seek_mutex_;
 
-    std::array<std::optional<WorkerExitReason>,static_cast<std::size_t>(WorkerKind::Count)>
-        worker_exit_reasons_{};
+    std::array<
+        std::optional<WorkerExitReason>,
+        static_cast<std::size_t>(WorkerKind::Count)> worker_exit_reasons_{};
 
     PipelineExitReason exit_reason_{PipelineExitReason::None};
 

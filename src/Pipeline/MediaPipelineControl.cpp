@@ -16,10 +16,6 @@ namespace
         switch(state)
         {
         case PlayerState::Idle: return "Idle";
-        case PlayerState::Opening: return "Opening";
-        case PlayerState::Opened: return "Opened";
-        case PlayerState::Ready: return "Ready";
-        case PlayerState::Preparing: return "Preparing";
         case PlayerState::Playing: return "Playing";
         case PlayerState::Paused: return "Paused";
         case PlayerState::Seeking: return "Seeking";
@@ -164,14 +160,16 @@ bool MediaPipeline::stop()
     return true;
 }
 
-double MediaPipeline::audio_clock_seconds() const
+AudioClockSnapshot MediaPipeline::current_audio_clock() const
 {
-    if(!audio_clock_.valid())
+    AudioClockSnapshot clock = audio_output_->clock_snapshot();
+
+    if(clock.generation != seek_generation_.load(std::memory_order_acquire))
     {
-        return 0.0;
+        clock.valid = false;
     }
 
-    return audio_clock_.seconds();
+    return clock;
 }
 
 
@@ -186,8 +184,8 @@ double MediaPipeline::position_seconds() const
         const double origin =
             seek_target_seconds_.load();
 
-        const double elapsed =
-            audio_clock_seconds();
+        const AudioClockSnapshot clock = current_audio_clock();
+        const double elapsed = clock.valid ? clock.elapsed_seconds : 0.0;
 
         const double position =
             origin + elapsed;
@@ -265,21 +263,8 @@ bool MediaPipeline::is_valid_transition(PlayerState from, PlayerState to)
     switch(from)
     {
     case PlayerState::Idle:
-        return to == PlayerState::Opening;
-
-    case PlayerState::Opening:
-        return to == PlayerState::Opened ||
+        return to == PlayerState::Playing ||
                to == PlayerState::Error;
-
-    case PlayerState::Opened:
-        return to == PlayerState::Preparing;
-
-    case PlayerState::Preparing:
-        return to == PlayerState::Ready ||
-               to == PlayerState::Error;
-
-    case PlayerState::Ready:
-        return to == PlayerState::Playing;
 
     case PlayerState::Playing:
         return to == PlayerState::Paused ||
@@ -371,8 +356,6 @@ bool MediaPipeline::pause()
 
     audio_output_->pause();
 
-    audio_clock_.pause();
-
     if(!has_audio_)
     {
         video_clock_.pause();
@@ -392,8 +375,6 @@ bool MediaPipeline::resume()
     }
 
     audio_output_->resume();
-
-    audio_clock_.resume();
 
     if(!has_audio_)
     {
@@ -465,17 +446,6 @@ void MediaPipeline::set_muted(bool muted)
     audio_output_->set_muted(muted);
 }
 
-double MediaPipeline::volume() const
-{
-    return audio_output_->volume();
-}
-
-bool MediaPipeline::muted() const
-{
-    return audio_output_->muted();
-}
-
-
 void MediaPipeline::clear_pipeline_for_seek()
 {
     log_cache_metrics("before seek clear");
@@ -535,8 +505,6 @@ bool MediaPipeline::handle_pending_seek()
     }
 
     dispatcher_.set_generation(next_generation);
-
-    audio_clock_.invalidate();
 
     video_clock_.invalidate();
 

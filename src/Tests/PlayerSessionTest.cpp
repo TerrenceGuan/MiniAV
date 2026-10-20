@@ -1,144 +1,41 @@
 
-#include "Player/PlayerController.h"
-#include "Audio/AudioOutput.h"
-#include "Video/VideoOutput.h"
+#include "Tests/AsyncControllerHarness.h"
 #include "Pipeline/MediaPipeline.h"
+#include "Tests/Support/TestOutputs.h"
+#include "Tests/Support/TestPipeline.h"
+#include "Tests/Support/TestRunner.h"
+#include "Tests/Support/TestWait.h"
 
-#include <atomic>
-#include <memory>
 #include <cmath>
+#include <memory>
 #include <iostream>
 #include <chrono>
-#include <thread>
 #include <limits>
 
 namespace
 {
 constexpr const char* kMediaPath = "samples/BeatTest.mp4";
 
-
-class ControllerTestAudioOutput : public AudioOutput
-{
-public:
-    bool open(int sample_rate, int channels) override
-    {
-        return sample_rate > 0 && channels > 0;
-    }
-
-    bool write(const AudioBuffer&) override
-    {
-        return !stop_requested_.load();
-    }
-
-    double clock_seconds() const override
-    {
-        return 0.0;
-    }
-
-    bool clock_started() const override
-    {
-        return true;
-    }
-
-    void request_stop() override
-    {
-        stop_requested_.store(true);
-    }
-
-    void close(AudioCloseMode) override
-    {
-    }
-
-    void pause() override
-    {
-    }
-
-    void resume() override
-    {
-    }
-
-    void reset_for_seek() override
-    {
-    }
-
-
-    bool set_volume(double volume) override
-    {
-        if(!std::isfinite(volume) ||
-        volume < 0.0 ||
-        volume > 1.0)
-        {
-            return false;
-        }
-
-        volume_ = volume;
-        return true;
-    }
-
-    void set_muted(bool muted) override
-    {
-        muted_ = muted;
-    }
-
-    double volume() const override
-    {
-        return volume_;
-    }
-
-    bool muted() const override
-    {
-        return muted_;
-    }
-
-    
-
-private:
-    std::atomic<bool> stop_requested_{false};
-    double volume_ = 1.0;
-    bool muted_ = false;
-};
-
-
-class ControllerTestVideoOutput : public VideoOutput
-{
-public:
-    explicit ControllerTestVideoOutput(bool fail_render)
-        : fail_render_(fail_render)
-    {
-    }
-
-    bool open(int width, int height) override
-    {
-        return width > 0 && height > 0;
-    }
-
-    bool render(const AVFrame&) override
-    {
-        return !fail_render_;
-    }
-
-    void close() override
-    {
-    }
-
-private:
-    bool fail_render_ = false;
-};
+// Scope: user-visible session lifecycle, snapshots, media metadata and
+// settings that survive session replacement. Async queue behavior is covered
+// by AsyncPlayerControllerTest.
 
 
 bool test_runtime_error_then_reopen()
 {
     int session_count = 0;
 
-    PlayerController controller(
+    SynchronousControllerHarness controller(
         [&session_count]() -> std::unique_ptr<MediaPipeline>
         {
             ++session_count;
 
             return std::make_unique<MediaPipeline>(
-                std::make_unique<ControllerTestAudioOutput>(),
-                std::make_unique<ControllerTestVideoOutput>(
-                    session_count == 1));
+                std::make_unique<miniav::test::TestAudioOutput>(),
+                std::make_unique<miniav::test::TestVideoOutput>(
+                    miniav::test::TestVideoOutputOptions{
+                        false,
+                        session_count == 1}));
         });
 
     // 第一会话：注入视频输出故障。
@@ -148,35 +45,29 @@ bool test_runtime_error_then_reopen()
         return false;
     }
 
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::seconds(5);
-
-    bool observed_error = false;
-
-    while(std::chrono::steady_clock::now() < deadline)
-    {
-        const auto snapshot = controller.snapshot();
-
-        if(snapshot.state == PlayerState::Error)
+    const bool reached_terminal_state = miniav::test::wait_until(
+        [&controller]()
         {
-            if(snapshot.error_message.empty())
-            {
-                std::cerr << "Runtime error has no message\n";
-                return false;
-            }
+            const PlayerState state = controller.snapshot().state;
+            return state == PlayerState::Error ||
+                   state == PlayerState::Completed ||
+                   state == PlayerState::Stopped;
+        },
+        std::chrono::seconds(5),
+        std::chrono::milliseconds(5));
 
-            observed_error = true;
-            break;
-        }
+    const PlayerSnapshot error_snapshot = controller.snapshot();
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(5));
-    }
-
-    if(!observed_error)
+    if(!reached_terminal_state ||
+       error_snapshot.state != PlayerState::Error)
     {
         std::cerr << "Runtime recovery: error timeout\n";
+        return false;
+    }
+
+    if(error_snapshot.error_message.empty())
+    {
+        std::cerr << "Runtime error has no message\n";
         return false;
     }
 
@@ -217,18 +108,20 @@ bool test_runtime_error_then_reopen()
 
 bool test_initial_snapshot()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
     const auto snapshot = controller.snapshot();
 
     return snapshot.state == PlayerState::Idle &&
            snapshot.position_seconds == 0.0 &&
-           !snapshot.duration_known &&
+           !snapshot.duration_seconds.has_value() &&
            snapshot.error_message.empty();
 }
 
 bool test_commands_without_session()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(controller.pause() ||
        controller.resume() ||
@@ -246,7 +139,8 @@ bool test_commands_without_session()
 
 bool test_invalid_open()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(controller.open(""))
     {
@@ -255,10 +149,12 @@ bool test_invalid_open()
 
     auto snapshot = controller.snapshot();
 
-    if(snapshot.state != PlayerState::Error ||
-       snapshot.error_message.empty())
+    // Async command validation rejects an empty path before it enters the
+    // worker queue, so the playback session remains untouched.
+    if(snapshot.state != PlayerState::Idle ||
+       !snapshot.error_message.empty())
     {
-        std::cerr << "Empty path error not reported\n";
+        std::cerr << "Empty path changed session state\n";
         return false;
     }
 
@@ -299,7 +195,8 @@ bool test_invalid_open()
 
 bool test_open_pause_resume_stop()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.open(kMediaPath))
     {
@@ -360,7 +257,8 @@ bool test_open_pause_resume_stop()
 
 bool test_repeated_stop()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.open(kMediaPath))
     {
@@ -383,7 +281,8 @@ bool test_repeated_stop()
 
 bool test_invalid_seek()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.open(kMediaPath))
     {
@@ -407,7 +306,8 @@ bool test_invalid_seek()
 
 bool test_snapshot_values()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.open(kMediaPath))
     {
@@ -416,14 +316,13 @@ bool test_snapshot_values()
 
     const auto snapshot = controller.snapshot();
 
-    
     const bool valid =
         snapshot.state == PlayerState::Playing &&
         std::isfinite(snapshot.position_seconds) &&
         snapshot.position_seconds >= 0.0 &&
-        snapshot.duration_known &&
-        std::isfinite(snapshot.duration_seconds) &&
-        snapshot.duration_seconds > 0.0;
+        snapshot.duration_seconds.has_value() &&
+        std::isfinite(*snapshot.duration_seconds) &&
+        *snapshot.duration_seconds > 0.0;
 
     if(!valid)
     {
@@ -431,11 +330,10 @@ bool test_snapshot_values()
             << "Snapshot validation failed:"
             << " state=" << static_cast<int>(snapshot.state)
             << " position=" << snapshot.position_seconds
-            << " duration_known=" << snapshot.duration_known
-            << " duration=" << snapshot.duration_seconds
+            << " duration_known=" << snapshot.duration_seconds.has_value()
+            << " duration=" << snapshot.duration_seconds.value_or(0.0)
             << '\n';
     }
-
 
     if(!controller.stop())
     {
@@ -447,7 +345,8 @@ bool test_snapshot_values()
 
 bool test_natural_eof()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.open(kMediaPath))
     {
@@ -462,33 +361,31 @@ bool test_natural_eof()
         return false;
     }
 
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::seconds(15);
-
-    while(std::chrono::steady_clock::now() < deadline)
+    const bool reached_terminal_state = miniav::test::wait_until(
+        [&controller]()
     {
-        const auto state = controller.snapshot().state;
+        const PlayerState state = controller.snapshot().state;
+        return state == PlayerState::Completed ||
+               state == PlayerState::Error ||
+               state == PlayerState::Stopped;
+    },
+        std::chrono::seconds(15),
+        std::chrono::milliseconds(10));
 
-        if(state == PlayerState::Completed)
-        {
-            return true;
-        }
-
-        if(state == PlayerState::Error ||
-           state == PlayerState::Stopped)
-        {
-            std::cerr << "Natural EOF: unexpected final state\n";
-            return false;
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(10));
+    if(!reached_terminal_state)
+    {
+        std::cerr << "Natural EOF: timeout\n";
+        controller.stop();
+        return false;
     }
 
-    std::cerr << "Natural EOF: timeout\n";
-    controller.stop();
-    return false;
+    if(controller.snapshot().state != PlayerState::Completed)
+    {
+        std::cerr << "Natural EOF: unexpected final state\n";
+        return false;
+    }
+
+    return true;
 }
 
 bool test_immediate_stop()
@@ -497,7 +394,8 @@ bool test_immediate_stop()
 
     for(int i = 0; i < kIterations; ++i)
     {
-        PlayerController controller;
+        SynchronousControllerHarness controller(
+            miniav::test::make_test_pipeline_factory());
 
         if(!controller.open(kMediaPath))
         {
@@ -530,7 +428,8 @@ bool test_immediate_stop()
 
 bool test_reopen_after_completed()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     if(!controller.open(kMediaPath))
     {
@@ -544,27 +443,27 @@ bool test_reopen_after_completed()
         return false;
     }
 
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::seconds(15);
-
-    while(controller.snapshot().state != PlayerState::Completed)
+    const bool reached_terminal_state = miniav::test::wait_until(
+        [&controller]()
     {
-        if(std::chrono::steady_clock::now() >= deadline)
-        {
-            std::cerr << "Reopen: first playback timeout\n";
-            controller.stop();
-            return false;
-        }
+        const PlayerState state = controller.snapshot().state;
+        return state == PlayerState::Completed ||
+               state == PlayerState::Error;
+    },
+        std::chrono::seconds(15),
+        std::chrono::milliseconds(10));
 
-        if(controller.snapshot().state == PlayerState::Error)
-        {
-            std::cerr << "Reopen: first playback failed\n";
-            return false;
-        }
+    if(!reached_terminal_state)
+    {
+        std::cerr << "Reopen: first playback timeout\n";
+        controller.stop();
+        return false;
+    }
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(10));
+    if(controller.snapshot().state == PlayerState::Error)
+    {
+        std::cerr << "Reopen: first playback failed\n";
+        return false;
     }
 
     if(!controller.open(kMediaPath))
@@ -587,13 +486,13 @@ bool test_reopen_after_completed()
 
 bool test_media_info_lifecycle()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     // 1. 初始状态：不存在有效媒体信息。
     const auto initial = controller.snapshot();
 
-    if(initial.media_info_valid ||
-       initial.media_info.has_video ||
+    if(initial.media_info.has_video ||
        initial.media_info.has_audio)
     {
         std::cerr << "MediaInfo: initial state not empty\n";
@@ -610,8 +509,7 @@ bool test_media_info_lifecycle()
     const auto opened = controller.snapshot();
     const auto& info = opened.media_info;
 
-    if(!opened.media_info_valid ||
-       (!info.has_video && !info.has_audio))
+    if(!info.has_video && !info.has_audio)
     {
         std::cerr << "MediaInfo: missing stream information\n";
         controller.stop();
@@ -651,7 +549,7 @@ bool test_media_info_lifecycle()
     const auto stopped = controller.snapshot();
 
     if(stopped.state != PlayerState::Stopped ||
-       !stopped.media_info_valid ||
+       (!stopped.media_info.has_video && !stopped.media_info.has_audio) ||
        stopped.media_info.video_codec != saved_info.video_codec ||
        stopped.media_info.audio_codec != saved_info.audio_codec ||
        stopped.media_info.video_width != saved_info.video_width ||
@@ -678,7 +576,6 @@ bool test_media_info_lifecycle()
 
     if(failed.state != PlayerState::Error ||
        failed.error_message.empty() ||
-       failed.media_info_valid ||
        failed.media_info.has_video ||
        failed.media_info.has_audio)
     {
@@ -696,7 +593,7 @@ bool test_media_info_lifecycle()
     const auto recovered = controller.snapshot();
 
     if(recovered.state != PlayerState::Playing ||
-       !recovered.media_info_valid ||
+       (!recovered.media_info.has_video && !recovered.media_info.has_audio) ||
        !recovered.error_message.empty() ||
        recovered.media_info.video_codec !=
            saved_info.video_codec ||
@@ -721,7 +618,8 @@ bool test_media_info_lifecycle()
 
 bool test_volume_mute_across_sessions()
 {
-    PlayerController controller;
+    SynchronousControllerHarness controller(
+        miniav::test::make_test_pipeline_factory());
 
     const auto initial = controller.snapshot();
 
@@ -741,8 +639,9 @@ bool test_volume_mute_across_sessions()
 
     controller.set_muted(true);
 
-    if(controller.volume() != 0.5 ||
-       !controller.muted())
+    const auto configured = controller.snapshot();
+
+    if(configured.volume != 0.5 || !configured.muted)
     {
         std::cerr << "Volume: initial settings not saved\n";
         return false;
@@ -881,23 +780,21 @@ bool test_volume_mute_across_sessions()
 
 int main()
 {
-    if(!test_initial_snapshot() ||
-       !test_commands_without_session() ||
-       !test_invalid_open() ||
-       !test_open_pause_resume_stop() ||
-       !test_repeated_stop() ||
-       !test_invalid_seek() ||
-       !test_snapshot_values() || 
-       !test_natural_eof() || 
-       !test_immediate_stop() || 
-       !test_reopen_after_completed() || 
-       !test_runtime_error_then_reopen() ||
-       !test_media_info_lifecycle() ||
-       !test_volume_mute_across_sessions())
-    {
-        return 1;
-    }
+    const miniav::test::TestCase tests[] = {
+        {"initial snapshot", test_initial_snapshot},
+        {"commands without session", test_commands_without_session},
+        {"invalid open", test_invalid_open},
+        {"open pause resume stop", test_open_pause_resume_stop},
+        {"repeated stop", test_repeated_stop},
+        {"invalid seek", test_invalid_seek},
+        {"snapshot values", test_snapshot_values},
+        {"natural EOF", test_natural_eof},
+        {"immediate stop", test_immediate_stop},
+        {"reopen after completed", test_reopen_after_completed},
+        {"runtime error then reopen", test_runtime_error_then_reopen},
+        {"media info lifecycle", test_media_info_lifecycle},
+        {"volume and mute across sessions", test_volume_mute_across_sessions}
+    };
 
-    std::cout << "PlayerController checks passed\n";
-    return 0;
+    return miniav::test::run_test_cases("player session", tests);
 }
