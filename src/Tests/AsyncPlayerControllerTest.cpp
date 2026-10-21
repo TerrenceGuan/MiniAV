@@ -5,6 +5,7 @@
 #include "Tests/Support/TestWait.h"
 
 #include <chrono>
+#include <future>
 #include <iostream>
 
 namespace
@@ -339,6 +340,117 @@ bool test_command_failure_status()
     return true;
 }
 
+bool expect_factory_open_failure(
+    AsyncPlayerController::PipelineFactory factory,
+    const char* expected_error)
+{
+    AsyncPlayerController controller(std::move(factory));
+
+    if(!controller.submit({PlayerCommandType::Open, kMediaPath, 0.0}))
+    {
+        return false;
+    }
+
+    const std::uint64_t command_id = controller.status().command.id;
+
+    if(!wait_for_command_phase(
+           controller,
+           command_id,
+           CommandPhase::Failed,
+           std::chrono::seconds(5)))
+    {
+        return false;
+    }
+
+    const auto status = controller.status();
+    return status.player.state == PlayerState::Error &&
+           status.command.error_message.find(expected_error) !=
+               std::string::npos;
+}
+
+bool test_pipeline_factory_failures()
+{
+    if(!expect_factory_open_failure(
+           AsyncPlayerController::PipelineFactory{},
+           "not configured"))
+    {
+        std::cerr << "Empty pipeline factory failure was not reported\n";
+        return false;
+    }
+
+    if(!expect_factory_open_failure(
+           []()
+           {
+               return std::unique_ptr<MediaPipeline>{};
+           },
+           "returned null"))
+    {
+        std::cerr << "Null pipeline factory result was not reported\n";
+        return false;
+    }
+
+    return expect_factory_open_failure(
+        []()
+        {
+            miniav::test::TestAudioOutputOptions options;
+            options.fail_set_volume = true;
+            return std::make_unique<MediaPipeline>(
+                std::make_unique<miniav::test::TestAudioOutput>(options),
+                std::make_unique<miniav::test::TestVideoOutput>());
+        },
+        "saved volume");
+}
+
+bool test_close_cancels_queued_command_status()
+{
+    std::promise<void> factory_entered;
+    auto entered = factory_entered.get_future();
+    std::promise<void> release_factory;
+    auto release = release_factory.get_future().share();
+
+    AsyncPlayerController controller(
+        [&factory_entered, release]() mutable
+        {
+            factory_entered.set_value();
+            release.wait();
+            return miniav::test::make_test_pipeline_ptr();
+        });
+
+    if(!controller.submit({PlayerCommandType::Open, kMediaPath, 0.0}) ||
+       entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        release_factory.set_value();
+        return false;
+    }
+
+    if(!controller.submit({PlayerCommandType::Pause, "", 0.0}))
+    {
+        release_factory.set_value();
+        return false;
+    }
+
+    const auto queued = controller.status().command;
+    controller.request_close();
+    const auto cancelled = controller.status().command;
+
+    const bool valid =
+        queued.phase == CommandPhase::Queued &&
+        cancelled.id == queued.id &&
+        cancelled.type == PlayerCommandType::Pause &&
+        cancelled.phase == CommandPhase::Cancelled &&
+        !cancelled.error_message.empty();
+
+    release_factory.set_value();
+
+    if(!valid)
+    {
+        std::cerr << "Queued command did not retain Cancelled status\n";
+        return false;
+    }
+
+    return wait_for_close(controller, std::chrono::seconds(5));
+}
+
 bool test_bounded_queue_and_stop_priority()
 {
     AsyncPlayerController controller(
@@ -406,6 +518,8 @@ int main()
         {"open close race", test_open_close_race},
         {"command success status", test_command_success_status},
         {"command failure status", test_command_failure_status},
+        {"pipeline factory failures", test_pipeline_factory_failures},
+        {"close cancels queued command status", test_close_cancels_queued_command_status},
         {"bounded queue and stop priority", test_bounded_queue_and_stop_priority}
     };
 

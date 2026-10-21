@@ -58,23 +58,6 @@ ctest --test-dir build --output-on-failure
 Source code ZIP。开发构建使用 MSYS2 FFmpeg；公开便携包由下面的独立 LGPL 构建流程
 生成。
 
-### Ubuntu / Debian
-
-```bash
-sudo apt update
-sudo apt install -y \
-  git build-essential cmake ninja-build pkg-config ffmpeg \
-  libavformat-dev libavcodec-dev libavutil-dev \
-  libswscale-dev libswresample-dev libsdl2-dev
-
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-./build/MiniAV
-```
-
-Linux 源码构建保留用于代码可移植性；R6 交付物是 Windows x64 便携包。
-
 ## 生成 Windows 便携包
 
 以下命令在仓库根目录的 PowerShell 中运行。第一步从 FFmpeg 官方站点下载固定版本
@@ -105,7 +88,8 @@ artifacts/MiniAV-0.1.0-windows-x64.zip
 ./tools/Verify.ps1 -Configuration Release
 ```
 
-测试覆盖队列契约与背压、播放器状态、控制器、音视频同步、Seek、单流与损坏媒体、
+当前注册 19 个 CTest 入口，其中 18 个验证入口、1 个媒体夹具入口。测试覆盖队列契约
+与背压、播放器状态、控制器、SDL 音频设备时钟、音视频同步、Seek、单流与损坏媒体、
 GUI 视频帧交接、音量、并发关闭、错误恢复、正常 EOF、CLI 行为以及 Windows Unicode
 路径转换。GitHub Actions 在 Windows UCRT64 环境中自动配置、构建并运行 CTest。
 
@@ -114,8 +98,6 @@ GUI 视频帧交接、音量、并发关闭、错误恢复、正常 EOF、CLI �
 ```powershell
 ./tools/Check-Repository.ps1
 ```
-
-完整上传步骤见 [GitHub 上传检查表](docs/GITHUB_UPLOAD_CHECKLIST.md)。
 
 ## 架构
 
@@ -158,7 +140,6 @@ flowchart LR
 - 使用软件解码，没有硬件解码；
 - 没有播放列表、倍速、全屏快捷键和拖放打开；
 - Windows 便携包尚未进行代码签名；
-- macOS 和 Linux 没有预构建发行包。
 
 ## 许可证
 

@@ -7,6 +7,8 @@
 #include <atomic>
 #include <iostream>
 #include <chrono>
+#include <limits>
+#include <string>
 #include <thread>
 
 constexpr const char* kTestMediaPath = "samples/BeatTest.mp4";
@@ -33,6 +35,38 @@ bool start_pipeline(MediaPipeline& pipeline)
 
 namespace
 {
+    bool test_player_state_names()
+    {
+        struct StateName
+        {
+            PlayerState state;
+            const char* name;
+        };
+
+        constexpr StateName expected[] = {
+            {PlayerState::Idle, "Idle"},
+            {PlayerState::Playing, "Playing"},
+            {PlayerState::Paused, "Paused"},
+            {PlayerState::Seeking, "Seeking"},
+            {PlayerState::Stopping, "Stopping"},
+            {PlayerState::Stopped, "Stopped"},
+            {PlayerState::Completed, "Completed"},
+            {PlayerState::Error, "Error"}
+        };
+
+        for(const StateName& item : expected)
+        {
+            if(std::string(player_state_name(item.state)) != item.name)
+            {
+                std::cerr << "state name: unexpected mapping\n";
+                return false;
+            }
+        }
+
+        return std::string(player_state_name(static_cast<PlayerState>(-1))) ==
+               "Unknown";
+    }
+
     bool expect_state(const MediaPipeline& pipeline, PlayerState expected, const char* test_name)
     {
         if(pipeline.state() != expected)
@@ -477,6 +511,46 @@ namespace
 
         return true;
     }
+
+    bool test_video_output_open_failure_transitions_to_error()
+    {
+        MediaPipeline pipeline(
+            std::make_unique<miniav::test::TestAudioOutput>(),
+            std::make_unique<miniav::test::TestVideoOutput>(
+                miniav::test::TestVideoOutputOptions{true, false}));
+
+        const bool started = pipeline.start(kTestMediaPath);
+
+        if(started && pipeline.wait())
+        {
+            std::cerr << "video open failure: pipeline unexpectedly completed\n";
+            return false;
+        }
+
+        return pipeline.state() == PlayerState::Error &&
+               pipeline.exit_reason() == PipelineExitReason::Error &&
+               !pipeline.error_message().empty();
+    }
+
+    bool test_audio_output_open_failure_transitions_to_error()
+    {
+        MediaPipeline pipeline(
+            std::make_unique<miniav::test::TestAudioOutput>(
+                miniav::test::TestAudioOutputOptions{true, false}),
+            std::make_unique<miniav::test::TestVideoOutput>());
+
+        const bool started = pipeline.start(kTestMediaPath);
+
+        if(started && pipeline.wait())
+        {
+            std::cerr << "audio open failure: pipeline unexpectedly completed\n";
+            return false;
+        }
+
+        return pipeline.state() == PlayerState::Error &&
+               pipeline.exit_reason() == PipelineExitReason::Error &&
+               !pipeline.error_message().empty();
+    }
     bool test_error_is_not_overwritten_by_stop()
     {
         MediaPipeline pipeline(
@@ -581,7 +655,7 @@ namespace
             PlayerState::Idle,
             "seek before start");
     }
-    bool test_negative_seek_fails()
+    bool test_invalid_seek_values_fail()
     {
         MediaPipeline pipeline = miniav::test::make_test_pipeline();
 
@@ -590,10 +664,20 @@ namespace
             return false;
         }
 
-        if(pipeline.seek(-1.0))
+        const double invalid_targets[] = {
+            -1.0,
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity()
+        };
+
+        for(double target : invalid_targets)
         {
-            std::cerr
-                << "negative seek: seek unexpectedly succeeded\n";
+            if(!pipeline.seek(target))
+            {
+                continue;
+            }
+
+            std::cerr << "invalid seek value unexpectedly succeeded\n";
 
             pipeline.stop();
             return false;
@@ -602,7 +686,45 @@ namespace
         if(!expect_state(
             pipeline,
             PlayerState::Playing,
-            "negative seek"))
+            "invalid seek value"))
+        {
+            pipeline.stop();
+            return false;
+        }
+
+        return pipeline.stop();
+    }
+    bool test_seek_to_zero_succeeds()
+    {
+        MediaPipeline pipeline = miniav::test::make_test_pipeline();
+
+        if(!start_pipeline(pipeline))
+        {
+            return false;
+        }
+
+        if(!pipeline.seek(0.0))
+        {
+            std::cerr << "seek to zero: seek failed\n";
+            pipeline.stop();
+            return false;
+        }
+
+        constexpr auto timeout = std::chrono::seconds(2);
+
+        if(!miniav::test::wait_until(
+               [&pipeline]()
+               {
+                   return pipeline.state() != PlayerState::Seeking;
+               },
+               timeout))
+        {
+            std::cerr << "seek to zero: timeout waiting for seek\n";
+            pipeline.stop();
+            return false;
+        }
+
+        if(!expect_state(pipeline, PlayerState::Playing, "seek to zero"))
         {
             pipeline.stop();
             return false;
@@ -765,6 +887,7 @@ namespace
 int main()
 {
     const miniav::test::TestCase tests[] = {
+        {"player state names", test_player_state_names},
         {"initial state is Idle", test_initial_state_is_idle},
         {"empty path becomes Error", test_empty_path_transitions_to_error},
         {"wait before start fails", test_wait_before_start_fails},
@@ -780,9 +903,12 @@ int main()
         {"stop while paused ends Stopped", test_stop_while_paused_ends_stopped},
         {"video output failure becomes Error", test_video_output_failure_transitions_to_error},
         {"audio output failure becomes Error", test_audio_output_failure_transitions_to_error},
+        {"video output open failure becomes Error", test_video_output_open_failure_transitions_to_error},
+        {"audio output open failure becomes Error", test_audio_output_open_failure_transitions_to_error},
         {"stop preserves existing Error", test_error_is_not_overwritten_by_stop},
         {"seek before start fails", test_seek_before_start_fails},
-        {"negative seek fails", test_negative_seek_fails},
+        {"invalid seek values fail", test_invalid_seek_values_fail},
+        {"seek to zero succeeds", test_seek_to_zero_succeeds},
         {"seek while paused returns Paused", test_seek_while_paused_returns_to_paused},
         {"rapid repeated seek succeeds", test_rapid_repeated_seek_succeeds}
     };

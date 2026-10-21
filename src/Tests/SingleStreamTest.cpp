@@ -41,6 +41,27 @@ bool run_case(const std::string& path, bool expect_audio, bool expect_video, con
         return false;
     }
 
+    const MediaInfo info = pipeline.media_info();
+
+    if (info.has_audio != expect_audio || info.has_video != expect_video) {
+        std::cerr << name << ": incorrect stream metadata flags\n";
+        return false;
+    }
+
+    if (expect_audio &&
+        (info.audio_codec.empty() || info.audio_sample_rate <= 0 ||
+         info.audio_channels <= 0)) {
+        std::cerr << name << ": incomplete audio metadata\n";
+        return false;
+    }
+
+    if (expect_video &&
+        (info.video_codec.empty() || info.video_width <= 0 ||
+         info.video_height <= 0)) {
+        std::cerr << name << ": incomplete video metadata\n";
+        return false;
+    }
+
     return true;
 }
 

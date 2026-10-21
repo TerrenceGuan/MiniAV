@@ -3,6 +3,7 @@
 #include "Queue/AudioQueue.h"
 #include "Queue/BoundedQueue.h"
 #include "Queue/FrameQueue.h"
+#include "Queue/PacketQueue.h"
 #include "Tests/Support/TestRunner.h"
 
 #include <chrono>
@@ -45,6 +46,19 @@ TestQueue make_test_queue(std::size_t max_items)
                 item.bytes,
                 item.duration_seconds};
         });
+}
+
+std::unique_ptr<AudioBuffer> make_audio_buffer(
+    int samples = 100,
+    int sample_rate = 1000)
+{
+    auto buffer = std::make_unique<AudioBuffer>();
+    buffer->sample_rate = sample_rate;
+    buffer->channels = 1;
+    buffer->samples = samples;
+    buffer->data.resize(
+        static_cast<std::size_t>(samples) * sizeof(std::int16_t));
+    return buffer;
 }
 
 bool expect_blocked(
@@ -365,6 +379,148 @@ bool test_frame_queue_measurement_and_generation()
            generation == 9;
 }
 
+bool test_frame_queue_byte_watermark_hysteresis()
+{
+    FrameQueue queue(20, 1000, 400);
+
+    for(std::uint64_t generation = 1; generation <= 3; ++generation)
+    {
+        auto frame = make_frame();
+
+        if(!frame)
+        {
+            return false;
+        }
+
+        frame->format = AV_PIX_FMT_YUV420P;
+        frame->width = 16;
+        frame->height = 16;
+
+        if(queue.push(std::move(frame), generation) != QueuePushResult::Pushed)
+        {
+            return false;
+        }
+    }
+
+    auto blocked_push = std::async(
+        std::launch::async,
+        [&queue]()
+        {
+            auto frame = make_frame();
+            frame->format = AV_PIX_FMT_YUV420P;
+            frame->width = 16;
+            frame->height = 16;
+            return queue.push(std::move(frame), 4);
+        });
+
+    if(!expect_blocked(blocked_push, "frame byte watermark"))
+    {
+        queue.cancel();
+        return false;
+    }
+
+    AVFramePtr consumed;
+    std::uint64_t generation = 0;
+
+    if(queue.pop(consumed, generation) != QueuePopResult::Item ||
+       !expect_blocked(blocked_push, "frame byte hysteresis"))
+    {
+        queue.cancel();
+        return false;
+    }
+
+    if(queue.pop(consumed, generation) != QueuePopResult::Item)
+    {
+        queue.cancel();
+        return false;
+    }
+
+    return expect_released(
+        blocked_push,
+        QueuePushResult::Pushed,
+        "frame byte watermark");
+}
+
+bool test_audio_queue_duration_watermark_hysteresis()
+{
+    AudioQueue queue(
+        20,
+        std::numeric_limits<std::size_t>::max(),
+        std::numeric_limits<std::size_t>::max(),
+        0.25,
+        0.11);
+
+    for(int i = 0; i < 3; ++i)
+    {
+        if(queue.push(make_audio_buffer()) != QueuePushResult::Pushed)
+        {
+            return false;
+        }
+    }
+
+    auto blocked_push = std::async(
+        std::launch::async,
+        [&queue]()
+        {
+            return queue.push(make_audio_buffer());
+        });
+
+    if(!expect_blocked(blocked_push, "audio duration watermark"))
+    {
+        queue.cancel();
+        return false;
+    }
+
+    std::unique_ptr<AudioBuffer> consumed;
+
+    if(queue.pop(consumed) != QueuePopResult::Item ||
+       !expect_blocked(blocked_push, "audio duration hysteresis"))
+    {
+        queue.cancel();
+        return false;
+    }
+
+    if(queue.pop(consumed) != QueuePopResult::Item)
+    {
+        queue.cancel();
+        return false;
+    }
+
+    return expect_released(
+        blocked_push,
+        QueuePushResult::Pushed,
+        "audio duration watermark");
+}
+
+bool test_media_queue_null_inputs_and_packet_generation()
+{
+    PacketQueue packets(10, 10000, 5000);
+    FrameQueue frames(10, 10000, 5000);
+    AudioQueue audio(10, 10000, 5000, 10.0, 5.0);
+
+    if(packets.push(AVPacketPtr{}, 1) != QueuePushResult::Cancelled ||
+       frames.push(AVFramePtr{}, 2) != QueuePushResult::Cancelled ||
+       audio.push(nullptr) != QueuePushResult::Cancelled)
+    {
+        std::cerr << "media queue accepted a null item\n";
+        return false;
+    }
+
+    auto packet = make_packet();
+
+    if(!packet || av_new_packet(packet.get(), 64) < 0 ||
+       packets.push(std::move(packet), 11) != QueuePushResult::Pushed)
+    {
+        return false;
+    }
+
+    AVPacketPtr consumed;
+    std::uint64_t generation = 0;
+
+    return packets.pop(consumed, generation) == QueuePopResult::Item &&
+           consumed && consumed->size == 64 && generation == 11;
+}
+
 } // namespace
 
 int main()
@@ -379,7 +535,10 @@ int main()
         {"finish wakes producer", test_finish_wakes_producer},
         {"metrics keep lifetime peaks", test_metrics_keep_lifetime_peaks},
         {"AudioQueue measurement and generation", test_audio_queue_measurement_and_generation},
-        {"FrameQueue measurement and generation", test_frame_queue_measurement_and_generation}
+        {"FrameQueue measurement and generation", test_frame_queue_measurement_and_generation},
+        {"FrameQueue byte watermark hysteresis", test_frame_queue_byte_watermark_hysteresis},
+        {"AudioQueue duration watermark hysteresis", test_audio_queue_duration_watermark_hysteresis},
+        {"media queue null inputs and packet generation", test_media_queue_null_inputs_and_packet_generation}
     };
 
     return miniav::test::run_test_cases("queue contract", tests);

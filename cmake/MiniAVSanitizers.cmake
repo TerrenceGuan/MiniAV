@@ -10,7 +10,7 @@ function(miniav_configure_sanitizers target_name)
         return()
     endif()
 
-    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
         message(
             FATAL_ERROR
             "MiniAV sanitizers require GCC or Clang. "

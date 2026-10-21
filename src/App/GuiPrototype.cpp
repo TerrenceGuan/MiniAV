@@ -14,11 +14,9 @@
 #include <cmath>
 
 #include <SDL2/SDL.h>
-#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
-#endif
 
 #include <SDL2/SDL_syswm.h>
 #include <cstring>
@@ -35,8 +33,6 @@
 #include <vector>
 
 
-
-#ifdef _WIN32
 
 static bool select_media_file(
     HWND owner,
@@ -80,8 +76,6 @@ static bool select_media_file(
     selected_path = *utf8_path;
     return true;
 }
-
-#endif
 
 namespace
 {
@@ -259,7 +253,6 @@ enum class GuiDiagnosticPhase
 
 int main(int argc, char* argv[])
 {
-#ifdef _WIN32
     std::vector<std::string> utf8_arguments;
     std::vector<char*> utf8_argv;
     int wide_argc = 0;
@@ -297,7 +290,6 @@ int main(int argc, char* argv[])
 
     argc = static_cast<int>(utf8_argv.size());
     argv = utf8_argv.data();
-#endif
 
     GuiDiagnosticsConfig diagnostics;
     std::string diagnostics_error;
@@ -861,10 +853,6 @@ int main(int argc, char* argv[])
             media_path,
             sizeof(media_path)
         );
-
-
-        #ifdef _WIN32
-
         ImGui::SameLine();
 
         if(ImGui::Button("Browse"))
@@ -891,9 +879,6 @@ int main(int argc, char* argv[])
                 }
             }
         }
-
-        #endif
-
 
         if(ImGui::Button("Open File"))
         {
@@ -946,36 +931,7 @@ int main(int argc, char* argv[])
 
         ImGui::Separator();
 
-        const char* state_text = "Unknown";
-
-        switch(player.state)
-        {
-        case PlayerState::Idle:
-            state_text = "Idle";
-            break;
-        case PlayerState::Playing:
-            state_text = "Playing";
-            break;
-        case PlayerState::Paused:
-            state_text = "Paused";
-            break;
-        case PlayerState::Seeking:
-            state_text = "Seeking";
-            break;
-        case PlayerState::Stopping:
-            state_text = "Stopping";
-            break;
-        case PlayerState::Completed:
-            state_text = "Completed";
-            break;
-        case PlayerState::Error:
-            state_text = "Error";
-            break;
-        default:
-            break;
-        }
-
-        ImGui::Text("State: %s", state_text);
+        ImGui::Text("State: %s", player_state_name(player.state));
 
         ImGui::Text(
             "Position: %.2f s",

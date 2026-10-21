@@ -9,25 +9,6 @@
 #include <algorithm>
 #include <cmath>
 
-namespace
-{
-    const char* player_state_name(PlayerState state)
-    {
-        switch(state)
-        {
-        case PlayerState::Idle: return "Idle";
-        case PlayerState::Playing: return "Playing";
-        case PlayerState::Paused: return "Paused";
-        case PlayerState::Seeking: return "Seeking";
-        case PlayerState::Stopping: return "Stopping";
-        case PlayerState::Stopped: return "Stopped";
-        case PlayerState::Completed: return "Completed";
-        case PlayerState::Error: return "Error";
-        }
-        return "Unknown";
-    }
-}
-
 bool MediaPipeline::wait()
 {
     {
@@ -390,9 +371,9 @@ bool MediaPipeline::resume()
 
 bool MediaPipeline::seek(double seconds)
 {
-    if(seconds < 0.0)
+    if(!std::isfinite(seconds) || seconds < 0.0)
     {
-        LOG_ERROR("seek() target must not be negative");
+        LOG_ERROR("seek() target must be finite and non-negative");
         return false;
     }
 

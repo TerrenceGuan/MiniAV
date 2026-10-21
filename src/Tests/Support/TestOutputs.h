@@ -21,6 +21,7 @@ struct TestAudioOutputOptions
     bool fail_write = false;
     double playback_rate = 20.0;
     std::chrono::milliseconds max_queued_duration{250};
+    bool fail_set_volume = false;
 };
 
 class TestAudioOutput final : public AudioOutput
@@ -164,7 +165,8 @@ public:
 
     bool set_volume(double volume) override
     {
-        if(!std::isfinite(volume) || volume < 0.0 || volume > 1.0)
+        if(options_.fail_set_volume ||
+           !std::isfinite(volume) || volume < 0.0 || volume > 1.0)
         {
             return false;
         }

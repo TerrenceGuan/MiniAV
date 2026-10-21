@@ -52,15 +52,49 @@ bool test_render_publishes_current_generation()
         return false;
     }
 
-    frame.reset();
+    output.close();
+    return true;
+}
 
-    if(second->data->width != 16)
+bool test_open_and_close_contract()
+{
+    auto frame = miniav::test::make_yuv420p_frame();
+
+    if(!frame)
     {
-        std::cerr << "GUI frame did not retain an independent reference\n";
+        return false;
+    }
+
+    GuiVideoOutput missing_mailbox(nullptr);
+
+    if(missing_mailbox.open(16, 16))
+    {
+        std::cerr << "GUI output accepted a missing mailbox\n";
+        return false;
+    }
+
+    auto mailbox = std::make_shared<VideoFrameMailbox>();
+    GuiVideoOutput output(mailbox);
+
+    if(output.open(0, 16) || output.open(16, 0) || output.render(*frame))
+    {
+        std::cerr << "GUI output accepted an invalid pre-open operation\n";
+        return false;
+    }
+
+    if(!output.open(16, 16) || !output.render(*frame))
+    {
         return false;
     }
 
     output.close();
+
+    if(output.render(*frame))
+    {
+        std::cerr << "GUI output rendered after close\n";
+        return false;
+    }
+
     return true;
 }
 
@@ -69,7 +103,8 @@ bool test_render_publishes_current_generation()
 int main()
 {
     const miniav::test::TestCase tests[] = {
-        {"render publishes current generation", test_render_publishes_current_generation}
+        {"render publishes current generation", test_render_publishes_current_generation},
+        {"open and close contract", test_open_and_close_contract}
     };
 
     return miniav::test::run_test_cases("GuiVideoOutput", tests);

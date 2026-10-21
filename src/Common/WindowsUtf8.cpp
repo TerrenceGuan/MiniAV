@@ -1,7 +1,5 @@
 #include "Common/WindowsUtf8.h"
 
-#ifdef _WIN32
-
 #include <windows.h>
 
 #include <limits>
@@ -57,5 +55,3 @@ std::optional<std::string> wide_to_utf8(std::wstring_view value) noexcept
 }
 
 }
-
-#endif

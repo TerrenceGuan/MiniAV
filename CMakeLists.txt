@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.22)
 
 project(MiniAV VERSION 0.1.0 LANGUAGES CXX)
 
+if(NOT WIN32)
+    message(FATAL_ERROR "MiniAV supports Windows only (MSYS2 UCRT64).")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -21,9 +25,8 @@ pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 
 # Some Windows pkg-config installations spell the compiler's implicit include
 # root as "bin/../include". Re-adding that directory with -isystem breaks
-# libstdc++ headers that use include_next (for example <cstdlib>). Keep the
-# imported target portable by dropping only paths the active compiler already
-# searches implicitly.
+# libstdc++ headers that use include_next (for example <cstdlib>). Drop paths
+# the active compiler already searches implicitly.
 function(miniav_filter_implicit_include_directories output_variable)
     set(miniav_filtered_include_directories)
 
@@ -34,9 +37,7 @@ function(miniav_filter_implicit_include_directories output_variable)
             miniav_normalized_include
             OUTPUT_VARIABLE miniav_normalized_include
         )
-        if(WIN32)
-            string(TOLOWER "${miniav_normalized_include}" miniav_normalized_include)
-        endif()
+        string(TOLOWER "${miniav_normalized_include}" miniav_normalized_include)
 
         set(miniav_is_implicit FALSE)
 
@@ -47,9 +48,7 @@ function(miniav_filter_implicit_include_directories output_variable)
                 miniav_normalized_implicit
                 OUTPUT_VARIABLE miniav_normalized_implicit
             )
-            if(WIN32)
-                string(TOLOWER "${miniav_normalized_implicit}" miniav_normalized_implicit)
-            endif()
+            string(TOLOWER "${miniav_normalized_implicit}" miniav_normalized_implicit)
 
             if(miniav_normalized_include STREQUAL miniav_normalized_implicit)
                 set(miniav_is_implicit TRUE)
@@ -149,12 +148,8 @@ target_include_directories(
 
 
 
-if(WIN32)
-    target_link_directories(miniav_imgui PUBLIC ${SDL2_LIBRARY_DIRS})
-    target_link_libraries(miniav_imgui PUBLIC SDL2 miniav_sanitizers)
-else()
-    target_link_libraries(miniav_imgui PUBLIC PkgConfig::SDL2 miniav_sanitizers)
-endif()
+target_link_directories(miniav_imgui PUBLIC ${SDL2_LIBRARY_DIRS})
+target_link_libraries(miniav_imgui PUBLIC SDL2 miniav_sanitizers)
 
 miniav_enable_warnings(miniav_imgui)
 
@@ -203,12 +198,8 @@ target_link_libraries(
     miniav_sanitizers
 )
 
-if(WIN32)
-    target_link_directories(miniav_core PUBLIC ${SDL2_LIBRARY_DIRS})
-    target_link_libraries(miniav_core PUBLIC SDL2)
-else()
-    target_link_libraries(miniav_core PUBLIC PkgConfig::SDL2)
-endif()
+target_link_directories(miniav_core PUBLIC ${SDL2_LIBRARY_DIRS})
+target_link_libraries(miniav_core PUBLIC SDL2)
 
 miniav_enable_warnings(miniav_core)
 
@@ -240,12 +231,10 @@ target_link_libraries(
     miniav_core
 )
 
-if(WIN32)
-    target_link_libraries(
-        miniav_gui_prototype
-        PRIVATE comdlg32 shell32
-    )
-endif()
+target_link_libraries(
+    miniav_gui_prototype
+    PRIVATE comdlg32 shell32
+)
 
 
 
@@ -266,16 +255,33 @@ if(BUILD_TESTING)
         "${PKG_CONFIG_EXECUTABLE}"
         DIRECTORY
     )
+    set(
+        MINIAV_TEST_FFMPEG_BIN_DIR
+        ""
+        CACHE PATH
+        "Optional FFmpeg DLL directory prepended to PATH for CTest"
+    )
 
     function(miniav_configure_test_runtime test_name)
-        if(WIN32)
-            set_tests_properties(
-                ${test_name}
-                PROPERTIES
-                ENVIRONMENT_MODIFICATION
-                "PATH=path_list_prepend:${MINIAV_RUNTIME_BIN_DIR}"
+        set(
+            miniav_test_environment_modifications
+            "PATH=path_list_prepend:${MINIAV_RUNTIME_BIN_DIR}"
+        )
+
+        if(MINIAV_TEST_FFMPEG_BIN_DIR)
+            list(
+                APPEND
+                miniav_test_environment_modifications
+                "PATH=path_list_prepend:${MINIAV_TEST_FFMPEG_BIN_DIR}"
             )
         endif()
+
+        set_tests_properties(
+            ${test_name}
+            PROPERTIES
+            ENVIRONMENT_MODIFICATION
+            "${miniav_test_environment_modifications}"
+        )
     endfunction()
 
     function(miniav_register_test test_name target_name label timeout_seconds)
@@ -513,6 +519,20 @@ if(BUILD_TESTING)
         src/Tests/PcmGainTest.cpp
         unit
         10
+    )
+
+    miniav_add_test(
+        sdl_audio_clock
+        sdl_audio_clock_test
+        src/Tests/SdlAudioClockTest.cpp
+        integration
+        15
+    )
+    set_tests_properties(
+        sdl_audio_clock
+        PROPERTIES
+        ENVIRONMENT "SDL_AUDIODRIVER=dummy"
+        RESOURCE_LOCK miniav_sdl_io
     )
 
     miniav_add_test(

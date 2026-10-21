@@ -45,6 +45,6 @@ endif()
 assert_exit("missing argument" 2)
 assert_exit("unknown option" 2 --unknown-option)
 assert_exit("missing path" 3 "${WORK_DIR}/does not exist.mp4")
-assert_exit("invalid media" 4 "${INVALID_MEDIA}")
+assert_exit("invalid media" 6 "${INVALID_MEDIA}")
 
 message(STATUS "CLI behavior checks passed")

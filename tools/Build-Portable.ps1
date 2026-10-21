@@ -87,6 +87,7 @@ $runtimeBin = Join-Path $Msys2Root "ucrt64\bin"
 $runtimePkgConfig = Join-Path $Msys2Root "ucrt64\lib\pkgconfig"
 $objdump = Join-Path $runtimeBin "objdump.exe"
 $cmake = Join-Path $runtimeBin "cmake.exe"
+$ctest = Join-Path $runtimeBin "ctest.exe"
 $buildPath = Resolve-RepositoryPath $BuildDir
 $artifactRoot = Resolve-RepositoryPath $OutputDir
 $packageName = "MiniAV-0.1.0-windows-x64"
@@ -99,7 +100,8 @@ foreach($requiredPath in @(
     $ffmpegBuildInfo,
     $runtimeBin,
     $objdump,
-    $cmake))
+    $cmake,
+    $ctest))
 {
     if(-not (Test-Path -LiteralPath $requiredPath))
     {
@@ -140,7 +142,8 @@ try
         "-B", $buildPath,
         "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=$Configuration",
-        "-DBUILD_TESTING=ON"
+        "-DBUILD_TESTING=ON",
+        "-DMINIAV_TEST_FFMPEG_BIN_DIR=$ffmpegBin"
     )
 
     if(-not [string]::IsNullOrWhiteSpace($ImGuiSourceDir))
@@ -159,8 +162,21 @@ try
     & $cmake @configureCommand
     if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & $cmake --build $buildPath --target miniav_gui_prototype player_session_test
+    & $cmake --build $buildPath
     if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $oldPath = $env:Path
+    $env:Path = "$ffmpegBin;$runtimeBin;$env:SystemRoot\System32;$env:SystemRoot"
+
+    try
+    {
+        & $ctest --test-dir $buildPath --output-on-failure
+        if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    finally
+    {
+        $env:Path = $oldPath
+    }
 }
 finally
 {
@@ -293,21 +309,6 @@ try
         throw "Portable package smoke test failed with exit code $LASTEXITCODE"
     }
 
-    Push-Location $repositoryRoot
-
-    try
-    {
-        & (Join-Path $buildPath "player_session_test.exe")
-
-        if($LASTEXITCODE -ne 0)
-        {
-            throw "Portable session test failed with exit code $LASTEXITCODE"
-        }
-    }
-    finally
-    {
-        Pop-Location
-    }
 }
 finally
 {

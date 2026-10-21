@@ -11,6 +11,7 @@
 #include <iostream>
 #include <chrono>
 #include <limits>
+#include <thread>
 
 namespace
 {
@@ -341,6 +342,65 @@ bool test_snapshot_values()
     }
 
     return valid;
+}
+
+bool test_paused_position_freezes_and_resumes()
+{
+    SynchronousControllerHarness controller(
+        []()
+        {
+            miniav::test::TestAudioOutputOptions options;
+            options.playback_rate = 1.0;
+            return std::make_unique<MediaPipeline>(
+                std::make_unique<miniav::test::TestAudioOutput>(options),
+                std::make_unique<miniav::test::TestVideoOutput>());
+        });
+
+    if(!controller.open(kMediaPath))
+    {
+        return false;
+    }
+
+    if(!miniav::test::wait_until(
+           [&controller]()
+           {
+               return controller.snapshot().position_seconds > 0.05;
+           },
+           std::chrono::seconds(2),
+           std::chrono::milliseconds(10)) ||
+       !controller.pause())
+    {
+        controller.stop();
+        return false;
+    }
+
+    const double paused_position = controller.snapshot().position_seconds;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const double still_paused_position = controller.snapshot().position_seconds;
+
+    if(std::abs(still_paused_position - paused_position) > 0.03)
+    {
+        std::cerr << "Paused playback position continued advancing\n";
+        controller.stop();
+        return false;
+    }
+
+    if(!controller.resume())
+    {
+        controller.stop();
+        return false;
+    }
+
+    const bool advanced = miniav::test::wait_until(
+        [&controller, still_paused_position]()
+        {
+            return controller.snapshot().position_seconds >
+                   still_paused_position + 0.05;
+        },
+        std::chrono::seconds(2),
+        std::chrono::milliseconds(10));
+
+    return controller.stop() && advanced;
 }
 
 bool test_natural_eof()
@@ -788,6 +848,7 @@ int main()
         {"repeated stop", test_repeated_stop},
         {"invalid seek", test_invalid_seek},
         {"snapshot values", test_snapshot_values},
+        {"paused position freezes and resumes", test_paused_position_freezes_and_resumes},
         {"natural EOF", test_natural_eof},
         {"immediate stop", test_immediate_stop},
         {"reopen after completed", test_reopen_after_completed},

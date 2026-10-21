@@ -1,11 +1,17 @@
 #include "Common/WindowsUtf8.h"
 
-#ifdef _WIN32
-
 #include <iostream>
 
 int main()
 {
+    const auto empty = miniav::wide_to_utf8(L"");
+
+    if(!empty.has_value() || !empty->empty())
+    {
+        std::cerr << "Empty UTF-16 input did not produce an empty string\n";
+        return 1;
+    }
+
     const auto converted = miniav::wide_to_utf8(L"D:\\媒体资料\\示例 文件.mp4");
 
     if(!converted.has_value() ||
@@ -26,12 +32,3 @@ int main()
     std::cout << "Windows UTF-8 path conversion passed\n";
     return 0;
 }
-
-#else
-
-int main()
-{
-    return 0;
-}
-
-#endif
