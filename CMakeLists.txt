@@ -162,6 +162,7 @@ set(
     src/Decoder/AudioResampler.cpp
     src/Decoder/FfmpegDecoder.cpp
     src/Ffmpeg/FfmpegError.cpp
+    src/Media/DataSource/FileDataSource.cpp
     src/Media/MediaReader.cpp
     src/Media/MediaUtils.cpp
     src/Pipeline/MediaPipeline.cpp
@@ -323,6 +324,14 @@ if(BUILD_TESTING)
         queue_contract
         queue_contract_test
         src/Tests/QueueContractTest.cpp
+        unit
+        10
+    )
+
+    miniav_add_test(
+        data_source
+        data_source_test
+        src/Tests/DataSourceTest.cpp
         unit
         10
     )
