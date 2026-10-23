@@ -160,6 +160,18 @@ class LoopbackHttpServer::Impl {
                 break;
             }
 
+            // Keep deliberately segmented replies independent of Nagle and
+            // delayed-ACK coalescing so idle-timeout tests control each gap.
+            const int no_delay = 1;
+            if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
+                           reinterpret_cast<const char*>(&no_delay),
+                           sizeof(no_delay)) == SOCKET_ERROR) {
+                const int error = WSAGetLastError();
+                close_socket(client);
+                set_error("TCP_NODELAY failed: " + std::to_string(error));
+                break;
+            }
+
             std::string request;
             std::array<char, 4096> buffer{};
             while (request.find("\r\n\r\n") == std::string::npos && request.size() <= 64U * 1024U) {

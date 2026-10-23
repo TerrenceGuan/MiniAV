@@ -1,24 +1,21 @@
 #include "Media/Http/HttpRangeClient.h"
 
-#include "Media/Http/HttpResponseParser.h"
-#include "Media/Http/HttpUrl.h"
-#include "Media/Http/WinsockTcpTransport.h"
+#include "Media/Http/WinHttpRangeBackend.h"
 
 #include <algorithm>
-#include <array>
-#include <chrono>
+#include <cctype>
+#include <climits>
 #include <limits>
 #include <new>
-#include <optional>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
 
 namespace {
 
-constexpr std::size_t max_header_bytes = 32U * 1024U;
-constexpr std::size_t receive_buffer_bytes = 16U * 1024U;
 constexpr std::size_t redirect_hard_limit = 3;
+constexpr std::size_t body_hard_limit = 8U * 1024U * 1024U;
+constexpr std::size_t read_chunk_size = 16U * 1024U;
 
 class AtomicFlagGuard {
   public:
@@ -31,85 +28,95 @@ class AtomicFlagGuard {
     std::atomic_flag& flag_;
 };
 
-class TransportCloseGuard {
-  public:
-    explicit TransportCloseGuard(IHttpTransport& transport) : transport_(transport) {}
-
-    ~TransportCloseGuard() {
-        transport_.close();
-    }
-
-  private:
-    IHttpTransport& transport_;
-};
-
-HttpRangeResult failure(HttpRangeError error, int http_status = 0,
-                        std::error_code transport_error = {}) {
+HttpRangeResult failure(HttpRangeError error, int status = 0, std::error_code system_error = {}) {
     HttpRangeResult result;
     result.error = error;
-    result.http_status = http_status;
-    result.transport_error = transport_error;
+    result.http_status = status;
+    result.transport_error = system_error;
     return result;
+}
+
+HttpRangeError map_backend_error(HttpBackendError error) {
+    switch (error) {
+    case HttpBackendError::None:
+        return HttpRangeError::None;
+    case HttpBackendError::ConnectTimeout:
+        return HttpRangeError::ConnectTimeout;
+    case HttpBackendError::ReadTimeout:
+        return HttpRangeError::ReadTimeout;
+    case HttpBackendError::TransportError:
+        return HttpRangeError::TransportError;
+    case HttpBackendError::MalformedResponse:
+        return HttpRangeError::MalformedResponse;
+    case HttpBackendError::HeaderTooLarge:
+        return HttpRangeError::HeaderTooLarge;
+    }
+    return HttpRangeError::TransportError;
 }
 
 HttpRangeError map_url_error(HttpUrlError error) {
-    switch (error) {
-    case HttpUrlError::UnsupportedScheme:
-        return HttpRangeError::UnsupportedScheme;
-    case HttpUrlError::InvalidUrl:
-        return HttpRangeError::InvalidUrl;
-    case HttpUrlError::None:
-        return HttpRangeError::None;
-    }
-    return HttpRangeError::InvalidUrl;
+    return error == HttpUrlError::UnsupportedScheme ? HttpRangeError::UnsupportedScheme
+                                                    : HttpRangeError::InvalidUrl;
 }
 
-enum class HeaderLookupStatus { Missing, Found, Conflict };
+bool equal_ascii_ignore_case(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size())
+        return false;
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        const auto lower = [](unsigned char c) {
+            return static_cast<unsigned char>(std::tolower(c));
+        };
+        if (lower(static_cast<unsigned char>(lhs[i])) != lower(static_cast<unsigned char>(rhs[i])))
+            return false;
+    }
+    return true;
+}
 
+std::string_view trim_ows(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+enum class LookupStatus { Missing, Found, Conflict };
 struct HeaderLookup {
-    HeaderLookupStatus status = HeaderLookupStatus::Missing;
+    LookupStatus status = LookupStatus::Missing;
     std::string value;
 };
 
-HeaderLookup find_consistent_header(const HttpResponseHead& response, std::string_view name) {
-    HeaderLookup result;
-    for (const HttpHeader& header : response.headers) {
-        if (header.name != name) {
+HeaderLookup lookup_header(const std::vector<HttpHeaderField>& headers, std::string_view name) {
+    HeaderLookup found;
+    for (const auto& header : headers) {
+        if (!equal_ascii_ignore_case(header.name, name))
             continue;
-        }
-        if (result.status == HeaderLookupStatus::Missing) {
-            result.status = HeaderLookupStatus::Found;
-            result.value = header.value;
-        } else if (result.value != header.value) {
-            result.status = HeaderLookupStatus::Conflict;
-            result.value.clear();
-            return result;
+        const std::string value(trim_ows(header.value));
+        if (found.status == LookupStatus::Missing) {
+            found.status = LookupStatus::Found;
+            found.value = value;
+        } else if (found.value != value) {
+            return {LookupStatus::Conflict, {}};
         }
     }
-    return result;
+    return found;
 }
 
-bool has_header(const HttpResponseHead& response, std::string_view name) {
-    return std::any_of(response.headers.begin(), response.headers.end(),
-                       [name](const HttpHeader& header) { return header.name == name; });
-}
-
-bool parse_unsigned(std::string_view text, std::uint64_t& value) {
-    if (text.empty()) {
+bool parse_unsigned(std::string_view text, std::uint64_t& result) {
+    if (text.empty())
         return false;
-    }
-    std::uint64_t parsed = 0;
-    for (const char character : text) {
-        if (character < '0' || character > '9') {
+    std::uint64_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9')
             return false;
-        }
-        const std::uint64_t digit = static_cast<std::uint64_t>(character - '0');
-        if (parsed > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
+        const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+        if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
             return false;
-        }
-        parsed = parsed * 10U + digit;
+        value = value * 10 + digit;
     }
-    value = parsed;
+    result = value;
     return true;
 }
 
@@ -120,37 +127,23 @@ struct ContentRange {
 };
 
 bool parse_content_range(std::string_view text, ContentRange& result) {
-    constexpr std::string_view prefix = "bytes ";
-    if (text.size() <= prefix.size()) {
+    text = trim_ows(text);
+    if (text.size() < 7 || !equal_ascii_ignore_case(text.substr(0, 6), "bytes "))
         return false;
-    }
-    for (std::size_t index = 0; index < prefix.size(); ++index) {
-        char character = text[index];
-        if (character >= 'A' && character <= 'Z') {
-            character = static_cast<char>(character - 'A' + 'a');
-        }
-        if (character != prefix[index]) {
-            return false;
-        }
-    }
-
-    const std::string_view range = text.substr(prefix.size());
-    const std::size_t dash = range.find('-');
-    const std::size_t slash = range.find('/');
+    text.remove_prefix(6);
+    const auto dash = text.find('-');
+    const auto slash = text.find('/');
     if (dash == std::string_view::npos || slash == std::string_view::npos || dash == 0 ||
-        dash >= slash || slash + 1 >= range.size() ||
-        range.find('-', dash + 1) != std::string_view::npos ||
-        range.find('/', slash + 1) != std::string_view::npos) {
+        slash <= dash + 1 || slash + 1 >= text.size() ||
+        text.find('-', dash + 1) != std::string_view::npos ||
+        text.find('/', slash + 1) != std::string_view::npos)
         return false;
-    }
-
     ContentRange parsed;
-    if (!parse_unsigned(range.substr(0, dash), parsed.first) ||
-        !parse_unsigned(range.substr(dash + 1, slash - dash - 1), parsed.last) ||
-        !parse_unsigned(range.substr(slash + 1), parsed.total) || parsed.first > parsed.last ||
-        parsed.last >= parsed.total) {
+    if (!parse_unsigned(text.substr(0, dash), parsed.first) ||
+        !parse_unsigned(text.substr(dash + 1, slash - dash - 1), parsed.last) ||
+        !parse_unsigned(text.substr(slash + 1), parsed.total) || parsed.first > parsed.last ||
+        parsed.last >= parsed.total)
         return false;
-    }
     result = parsed;
     return true;
 }
@@ -159,203 +152,73 @@ bool is_redirect(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
-std::string build_request(const HttpUrl& url, std::uint64_t first, std::uint64_t last) {
-    std::string request = "GET ";
-    request += url.target();
-    request += " HTTP/1.1\r\nHost: ";
-    request += url.host_header();
-    request += "\r\nRange: bytes=";
-    request += std::to_string(first);
-    request += '-';
-    request += std::to_string(last);
-    request += "\r\nConnection: close\r\n\r\n";
-    return request;
-}
-
-using Deadline = std::optional<std::chrono::steady_clock::time_point>;
-
-std::chrono::milliseconds effective_timeout(std::chrono::milliseconds configured,
-                                            const Deadline& deadline, bool& capped_by_total) {
-    capped_by_total = false;
-    if (!deadline) {
-        return configured;
-    }
-
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= *deadline) {
-        capped_by_total = true;
-        return std::chrono::milliseconds{0};
-    }
-
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
-    if (remaining.count() == 0) {
-        remaining = std::chrono::milliseconds{1};
-    }
-    if (remaining < configured) {
-        capped_by_total = true;
-        return remaining;
-    }
-    return configured;
-}
-
-bool total_deadline_expired(const Deadline& deadline) {
-    return deadline && std::chrono::steady_clock::now() >= *deadline;
-}
-
-HttpRangeError timeout_error(const Deadline& deadline, bool capped_by_total,
-                             HttpRangeError phase_error) {
-    return capped_by_total || total_deadline_expired(deadline) ? HttpRangeError::TotalTimeout
-                                                               : phase_error;
-}
-
 } // namespace
 
-HttpRangeClient::HttpRangeClient()
-    : HttpRangeClient([]() { return std::make_unique<WinsockTcpTransport>(); }) {}
+HttpRangeClient::HttpRangeClient() : HttpRangeClient(make_winhttp_range_backend) {}
 
-HttpRangeClient::HttpRangeClient(HttpTransportFactory transport_factory)
-    : transport_factory_(std::move(transport_factory)) {}
+HttpRangeClient::HttpRangeClient(HttpBackendFactory backend_factory)
+    : backend_factory_(std::move(backend_factory)) {}
 
 HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
     if (in_use_.test_and_set(std::memory_order_acquire)) {
         return failure(HttpRangeError::ConcurrentRequestNotAllowed);
     }
-    AtomicFlagGuard request_guard(in_use_);
-
-    if (!transport_factory_ || request.first_byte > request.last_byte ||
+    AtomicFlagGuard guard(in_use_);
+    if (!backend_factory_ || request.first_byte > request.last_byte ||
+        request.max_body_bytes == 0 || request.max_body_bytes > body_hard_limit ||
         request.timeouts.connect.count() <= 0 || request.timeouts.read.count() <= 0 ||
-        request.timeouts.total.count() < 0) {
+        request.timeouts.connect.count() > INT_MAX || request.timeouts.read.count() > INT_MAX ||
+        request.timeouts.total.count() != 0) {
         return failure(HttpRangeError::InvalidRequest);
     }
 
-    const std::uint64_t range_difference = request.last_byte - request.first_byte;
-    if (range_difference == std::numeric_limits<std::uint64_t>::max()) {
-        return failure(HttpRangeError::InvalidRequest);
-    }
-    const std::uint64_t requested_size = range_difference + 1U;
-    const std::vector<std::uint8_t> empty_body;
-    if (requested_size > empty_body.max_size()) {
+    const std::uint64_t difference = request.last_byte - request.first_byte;
+    if (difference >= request.max_body_bytes) {
         return failure(HttpRangeError::ResponseBodyTooLarge);
     }
+    const std::uint64_t requested_size = difference + 1;
 
-    HttpUrl current_url;
-    const HttpUrlError initial_url_error = HttpUrl::parse(request.url, current_url);
-    if (initial_url_error != HttpUrlError::None) {
-        return failure(map_url_error(initial_url_error));
-    }
+    HttpUrl url;
+    const auto url_error = HttpUrl::parse(request.url, url);
+    if (url_error != HttpUrlError::None)
+        return failure(map_url_error(url_error));
 
-    Deadline deadline;
-    if (request.timeouts.total.count() > 0) {
-        deadline = std::chrono::steady_clock::now() + request.timeouts.total;
-    }
-
-    std::unordered_set<std::string> visited_urls;
-    visited_urls.insert(current_url.canonical());
-    std::size_t redirects_followed = 0;
+    std::unordered_set<std::string> visited;
+    visited.insert(url.canonical());
+    std::size_t redirects = 0;
 
     while (true) {
-        if (total_deadline_expired(deadline)) {
-            return failure(HttpRangeError::TotalTimeout);
-        }
-
-        std::unique_ptr<IHttpTransport> transport = transport_factory_();
-        if (!transport) {
+        auto backend = backend_factory_();
+        if (!backend)
             return failure(HttpRangeError::TransportError);
+        const auto opened =
+            backend->open(url, request.first_byte, request.last_byte, request.timeouts);
+        if (opened.error != HttpBackendError::None) {
+            return failure(map_backend_error(opened.error), opened.http_status,
+                           opened.system_error);
         }
-        TransportCloseGuard close_guard(*transport);
-
-        bool capped_by_total = false;
-        auto timeout = effective_timeout(request.timeouts.connect, deadline, capped_by_total);
-        if (timeout.count() <= 0) {
-            return failure(HttpRangeError::TotalTimeout);
-        }
-
-        HttpTransportResult transport_result =
-            transport->connect(current_url.host(), current_url.port(), timeout);
-        if (transport_result.status == HttpTransportStatus::Timeout) {
-            return failure(
-                timeout_error(deadline, capped_by_total, HttpRangeError::ConnectTimeout));
-        }
-        if (transport_result.status != HttpTransportStatus::Success) {
-            return failure(HttpRangeError::TransportError, 0, transport_result.error);
-        }
-
-        const std::string request_text =
-            build_request(current_url, request.first_byte, request.last_byte);
-        timeout = effective_timeout(request.timeouts.read, deadline, capped_by_total);
-        if (timeout.count() <= 0) {
-            return failure(HttpRangeError::TotalTimeout);
-        }
-        transport_result =
-            transport->write_all(reinterpret_cast<const std::uint8_t*>(request_text.data()),
-                                 request_text.size(), timeout);
-        if (transport_result.status == HttpTransportStatus::Timeout) {
-            return failure(
-                timeout_error(deadline, capped_by_total, HttpRangeError::TransportError));
-        }
-        if (transport_result.status != HttpTransportStatus::Success ||
-            transport_result.bytes_transferred != request_text.size()) {
-            return failure(HttpRangeError::TransportError, 0, transport_result.error);
-        }
-
-        HttpResponseParser parser(max_header_bytes);
-        std::array<std::uint8_t, receive_buffer_bytes> receive_buffer{};
-        while (parser.status() == HttpResponseParseStatus::NeedMore) {
-            timeout = effective_timeout(request.timeouts.read, deadline, capped_by_total);
-            if (timeout.count() <= 0) {
-                return failure(HttpRangeError::TotalTimeout);
-            }
-            transport_result =
-                transport->read_some(receive_buffer.data(), receive_buffer.size(), timeout);
-            if (transport_result.status == HttpTransportStatus::Timeout) {
-                return failure(
-                    timeout_error(deadline, capped_by_total, HttpRangeError::ReadTimeout));
-            }
-            if (transport_result.status == HttpTransportStatus::Eof) {
-                return failure(HttpRangeError::MalformedResponse);
-            }
-            if (transport_result.status != HttpTransportStatus::Success ||
-                transport_result.bytes_transferred == 0 ||
-                transport_result.bytes_transferred > receive_buffer.size()) {
-                return failure(HttpRangeError::TransportError, 0, transport_result.error);
-            }
-
-            parser.consume(receive_buffer.data(), transport_result.bytes_transferred);
-        }
-
-        if (parser.status() == HttpResponseParseStatus::Error) {
-            return failure(parser.error() == HttpResponseParseError::HeaderTooLarge
-                               ? HttpRangeError::HeaderTooLarge
-                               : HttpRangeError::MalformedResponse);
-        }
-
-        const HttpResponseHead& head = parser.response();
-        const int status = head.status_code;
+        const int status = opened.http_status;
         if (is_redirect(status)) {
-            const HeaderLookup location = find_consistent_header(head, "location");
-            if (location.status == HeaderLookupStatus::Conflict) {
+            const auto location = lookup_header(opened.headers, "Location");
+            if (location.status == LookupStatus::Conflict) {
                 return failure(HttpRangeError::ConflictingHeader, status);
             }
-            if (location.status == HeaderLookupStatus::Missing || location.value.empty()) {
+            if (location.status == LookupStatus::Missing || location.value.empty()) {
                 return failure(HttpRangeError::RedirectError, status);
             }
-            if (redirects_followed >= std::min(request.max_redirects, redirect_hard_limit)) {
+            if (redirects >= std::min(request.max_redirects, redirect_hard_limit)) {
                 return failure(HttpRangeError::RedirectLimitExceeded, status);
             }
-
-            HttpUrl redirected;
-            const HttpUrlError redirect_error =
-                HttpUrl::resolve(current_url, location.value, redirected);
+            HttpUrl next;
+            const auto redirect_error = HttpUrl::resolve(url, location.value, next);
             if (redirect_error != HttpUrlError::None) {
                 return failure(map_url_error(redirect_error), status);
             }
-            const std::string canonical = redirected.canonical();
-            if (!visited_urls.insert(canonical).second) {
+            if (!visited.insert(next.canonical()).second) {
                 return failure(HttpRangeError::RedirectLoop, status);
             }
-
-            current_url = std::move(redirected);
-            ++redirects_followed;
+            url = std::move(next);
+            ++redirects;
             continue;
         }
 
@@ -374,96 +237,79 @@ HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
             return failure(HttpRangeError::UnexpectedHttpStatus, status);
         }
 
-        if (has_header(head, "transfer-encoding")) {
-            return failure(HttpRangeError::UnsupportedTransferEncoding, status);
-        }
-
-        const HeaderLookup length_header = find_consistent_header(head, "content-length");
-        const HeaderLookup range_header = find_consistent_header(head, "content-range");
-        if (length_header.status == HeaderLookupStatus::Conflict ||
-            range_header.status == HeaderLookupStatus::Conflict) {
+        const auto transfer = lookup_header(opened.headers, "Transfer-Encoding");
+        if (transfer.status == LookupStatus::Conflict) {
             return failure(HttpRangeError::ConflictingHeader, status);
         }
-        if (length_header.status == HeaderLookupStatus::Missing ||
-            range_header.status == HeaderLookupStatus::Missing) {
+        if (transfer.status != LookupStatus::Missing) {
+            return failure(HttpRangeError::UnsupportedTransferEncoding, status);
+        }
+        const auto encoding = lookup_header(opened.headers, "Content-Encoding");
+        if (encoding.status == LookupStatus::Conflict) {
+            return failure(HttpRangeError::ConflictingHeader, status);
+        }
+        if (encoding.status == LookupStatus::Found &&
+            !equal_ascii_ignore_case(encoding.value, "identity")) {
+            return failure(HttpRangeError::UnsupportedContentEncoding, status);
+        }
+
+        const auto range_header = lookup_header(opened.headers, "Content-Range");
+        const auto length_header = lookup_header(opened.headers, "Content-Length");
+        if (range_header.status == LookupStatus::Conflict ||
+            length_header.status == LookupStatus::Conflict) {
+            return failure(HttpRangeError::ConflictingHeader, status);
+        }
+        if (range_header.status == LookupStatus::Missing ||
+            length_header.status == LookupStatus::Missing) {
             return failure(HttpRangeError::MissingRequiredHeader, status);
         }
 
-        std::uint64_t content_length = 0;
-        ContentRange content_range;
-        if (!parse_unsigned(length_header.value, content_length)) {
-            return failure(HttpRangeError::ContentLengthMismatch, status);
-        }
-        if (!parse_content_range(range_header.value, content_range)) {
+        ContentRange range;
+        std::uint64_t length = 0;
+        if (!parse_content_range(range_header.value, range) || range.first != request.first_byte ||
+            range.last > request.last_byte ||
+            (range.last < request.last_byte && range.last + 1 != range.total)) {
             return failure(HttpRangeError::ContentRangeMismatch, status);
         }
-        if (content_range.first != request.first_byte || content_range.last > request.last_byte ||
-            (content_range.last < request.last_byte &&
-             content_range.last + 1U != content_range.total)) {
-            return failure(HttpRangeError::ContentRangeMismatch, status);
-        }
-
-        const std::uint64_t returned_size = content_range.last - content_range.first + 1U;
-        if (content_length != returned_size) {
+        if (!parse_unsigned(length_header.value, length) ||
+            length != range.last - range.first + 1) {
             return failure(HttpRangeError::ContentLengthMismatch, status);
         }
-        if (content_length > requested_size || content_length > empty_body.max_size()) {
+        if (length > requested_size || length > request.max_body_bytes) {
             return failure(HttpRangeError::ResponseBodyTooLarge, status);
         }
-        if (head.body_prefix.size() > content_length) {
-            return failure(HttpRangeError::ContentLengthMismatch, status);
+
+        std::vector<std::uint8_t> body;
+        try {
+            body.resize(static_cast<std::size_t>(length));
+        } catch (const std::bad_alloc&) {
+            return failure(HttpRangeError::ResponseBodyTooLarge, status);
+        }
+        std::size_t received = 0;
+        while (received < body.size()) {
+            const std::size_t remaining = body.size() - received;
+            const auto read =
+                backend->read_some(body.data() + received, std::min(remaining, read_chunk_size));
+            if (read.error != HttpBackendError::None) {
+                return failure(map_backend_error(read.error), status, read.system_error);
+            }
+            if (read.eof || read.bytes_read == 0) {
+                return failure(HttpRangeError::ShortBody, status, read.system_error);
+            }
+            if (read.bytes_read > remaining || read.bytes_read > read_chunk_size) {
+                return failure(HttpRangeError::ResponseBodyTooLarge, status);
+            }
+            received += read.bytes_read;
         }
 
         HttpRangeResult result;
         result.error = HttpRangeError::None;
         result.http_status = status;
-        result.response.first_byte = content_range.first;
-        result.response.last_byte = content_range.last;
-        result.response.total_size = content_range.total;
-        result.response.effective_url = current_url.canonical();
-        try {
-            result.response.body.reserve(static_cast<std::size_t>(content_length));
-            result.response.body.insert(result.response.body.end(), head.body_prefix.begin(),
-                                        head.body_prefix.end());
-        } catch (const std::bad_alloc&) {
-            return failure(HttpRangeError::ResponseBodyTooLarge, status);
-        }
-
-        while (result.response.body.size() < content_length) {
-            timeout = effective_timeout(request.timeouts.read, deadline, capped_by_total);
-            if (timeout.count() <= 0) {
-                return failure(HttpRangeError::TotalTimeout, status);
-            }
-
-            const std::size_t remaining =
-                static_cast<std::size_t>(content_length) - result.response.body.size();
-            transport_result = transport->read_some(
-                receive_buffer.data(), std::min(receive_buffer.size(), remaining), timeout);
-            if (transport_result.status == HttpTransportStatus::Timeout) {
-                return failure(
-                    timeout_error(deadline, capped_by_total, HttpRangeError::ReadTimeout), status);
-            }
-            if (transport_result.status == HttpTransportStatus::Eof) {
-                return failure(HttpRangeError::ShortBody, status);
-            }
-            if (transport_result.status != HttpTransportStatus::Success ||
-                transport_result.bytes_transferred == 0 ||
-                transport_result.bytes_transferred > remaining) {
-                return failure(HttpRangeError::TransportError, status, transport_result.error);
-            }
-
-            try {
-                result.response.body.insert(
-                    result.response.body.end(), receive_buffer.begin(),
-                    receive_buffer.begin() +
-                        static_cast<std::ptrdiff_t>(transport_result.bytes_transferred));
-            } catch (const std::bad_alloc&) {
-                return failure(HttpRangeError::ResponseBodyTooLarge, status);
-            }
-        }
-        if (total_deadline_expired(deadline)) {
-            return failure(HttpRangeError::TotalTimeout, status);
-        }
+        result.response.body = std::move(body);
+        result.response.first_byte = range.first;
+        result.response.last_byte = range.last;
+        result.response.total_size = range.total;
+        result.response.effective_url = url.canonical();
         return result;
     }
 }
@@ -486,8 +332,6 @@ const char* http_range_error_name(HttpRangeError error) noexcept {
         return "connect timeout";
     case HttpRangeError::ReadTimeout:
         return "read timeout";
-    case HttpRangeError::TotalTimeout:
-        return "total timeout";
     case HttpRangeError::MalformedResponse:
         return "malformed response";
     case HttpRangeError::HeaderTooLarge:
@@ -498,6 +342,8 @@ const char* http_range_error_name(HttpRangeError error) noexcept {
         return "conflicting header";
     case HttpRangeError::UnsupportedTransferEncoding:
         return "unsupported transfer encoding";
+    case HttpRangeError::UnsupportedContentEncoding:
+        return "unsupported content encoding";
     case HttpRangeError::RangeNotSupported:
         return "range not supported";
     case HttpRangeError::RangeNotSatisfiable:

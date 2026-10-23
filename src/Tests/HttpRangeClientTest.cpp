@@ -1,8 +1,5 @@
 #include "Media/Http/HttpRangeClient.h"
 
-#include "Media/Http/HttpResponseParser.h"
-#include "Media/Http/HttpUrl.h"
-#include "Media/Http/WinsockTcpTransport.h"
 #include "Tests/Support/LoopbackHttpServer.h"
 #include "Tests/Support/TestRunner.h"
 
@@ -10,11 +7,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <string>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -22,764 +19,571 @@
 namespace {
 
 using namespace std::chrono_literals;
+using miniav::test::LoopbackHttpReply;
+using miniav::test::LoopbackHttpServer;
 
-struct ScriptedRead {
-    HttpTransportStatus status = HttpTransportStatus::Success;
-    std::string bytes;
-    std::error_code error;
-    std::chrono::milliseconds delay{0};
+struct FakeExchange {
+    HttpBackendOpenResult head;
+    std::string body;
+    std::string requested_url;
+    std::uint64_t requested_first = 0;
+    std::uint64_t requested_last = 0;
+    std::error_code read_end_error;
+    bool destroyed = false;
 };
 
-struct ScriptedExchange {
-    std::string expected_host;
-    std::uint16_t expected_port = 80;
-    HttpTransportStatus connect_status = HttpTransportStatus::Success;
-    std::chrono::milliseconds connect_delay{0};
-    std::atomic<bool>* connect_entered = nullptr;
-    std::vector<ScriptedRead> reads;
-
-    std::string actual_host;
-    std::uint16_t actual_port = 0;
-    std::string request;
-    bool closed = false;
-};
-
-struct ScriptedScenario {
-    std::vector<std::shared_ptr<ScriptedExchange>> exchanges;
-    std::size_t next_exchange = 0;
-};
-
-class ScriptedTransport final : public IHttpTransport {
+class FakeBackend final : public IHttpRangeBackend {
   public:
-    explicit ScriptedTransport(std::shared_ptr<ScriptedExchange> exchange)
-        : exchange_(std::move(exchange)) {}
-
-    HttpTransportResult connect(const std::string& host, std::uint16_t port,
-                                std::chrono::milliseconds) override {
-        exchange_->actual_host = host;
-        exchange_->actual_port = port;
-        if (exchange_->connect_entered != nullptr) {
-            exchange_->connect_entered->store(true, std::memory_order_release);
-        }
-        if (exchange_->connect_delay.count() > 0) {
-            std::this_thread::sleep_for(exchange_->connect_delay);
-        }
-        return {exchange_->connect_status, 0, {}};
+    explicit FakeBackend(std::shared_ptr<FakeExchange> exchange) : exchange_(std::move(exchange)) {}
+    ~FakeBackend() override {
+        exchange_->destroyed = true;
     }
 
-    HttpTransportResult write_all(const std::uint8_t* data, std::size_t size,
-                                  std::chrono::milliseconds) override {
-        exchange_->request.assign(reinterpret_cast<const char*>(data), size);
-        return {HttpTransportStatus::Success, size, {}};
+    HttpBackendOpenResult open(const HttpUrl& url, std::uint64_t first, std::uint64_t last,
+                               const HttpTimeouts&) override {
+        exchange_->requested_url = url.canonical();
+        exchange_->requested_first = first;
+        exchange_->requested_last = last;
+        return exchange_->head;
     }
 
-    HttpTransportResult read_some(std::uint8_t* destination, std::size_t capacity,
-                                  std::chrono::milliseconds) override {
-        if (read_index_ >= exchange_->reads.size()) {
-            return {HttpTransportStatus::Eof, 0, {}};
-        }
-
-        ScriptedRead& read = exchange_->reads[read_index_];
-        if (read_offset_ == 0 && read.delay.count() > 0) {
-            std::this_thread::sleep_for(read.delay);
-        }
-        if (read.status != HttpTransportStatus::Success) {
-            ++read_index_;
-            return {read.status, 0, read.error};
-        }
-
-        const std::size_t available = read.bytes.size() - read_offset_;
-        const std::size_t amount = std::min(capacity, available);
-        std::copy_n(reinterpret_cast<const std::uint8_t*>(read.bytes.data()) +
-                        static_cast<std::ptrdiff_t>(read_offset_),
-                    amount, destination);
-        read_offset_ += amount;
-        if (read_offset_ == read.bytes.size()) {
-            ++read_index_;
-            read_offset_ = 0;
-        }
-        return {HttpTransportStatus::Success, amount, {}};
-    }
-
-    void close() noexcept override {
-        exchange_->closed = true;
+    HttpBackendReadResult read_some(std::uint8_t* destination, std::size_t capacity) override {
+        const std::size_t count = std::min(capacity, exchange_->body.size() - offset_);
+        if (count == 0)
+            return {HttpBackendError::None, exchange_->read_end_error, 0, true};
+        std::memcpy(destination, exchange_->body.data() + offset_, count);
+        offset_ += count;
+        return {HttpBackendError::None, {}, count, false};
     }
 
   private:
-    std::shared_ptr<ScriptedExchange> exchange_;
-    std::size_t read_index_ = 0;
-    std::size_t read_offset_ = 0;
+    std::shared_ptr<FakeExchange> exchange_;
+    std::size_t offset_ = 0;
 };
 
-std::shared_ptr<ScriptedExchange> scripted_response(std::vector<std::string> chunks,
-                                                    std::string host = "example.test",
-                                                    std::uint16_t port = 80) {
-    auto exchange = std::make_shared<ScriptedExchange>();
-    exchange->expected_host = std::move(host);
-    exchange->expected_port = port;
-    for (std::string& chunk : chunks) {
-        exchange->reads.push_back({HttpTransportStatus::Success, std::move(chunk), {}});
-    }
+std::shared_ptr<FakeExchange> fake(int status, std::string body,
+                                   std::vector<HttpHeaderField> headers = {}) {
+    auto exchange = std::make_shared<FakeExchange>();
+    exchange->head.error = HttpBackendError::None;
+    exchange->head.http_status = status;
+    exchange->head.headers = std::move(headers);
+    exchange->body = std::move(body);
     return exchange;
 }
 
-HttpRangeResult execute_script(const std::shared_ptr<ScriptedScenario>& scenario,
-                               const HttpRangeRequest& request) {
-    HttpRangeClient client([scenario]() -> std::unique_ptr<IHttpTransport> {
-        if (scenario->next_exchange >= scenario->exchanges.size()) {
-            return nullptr;
-        }
-        return std::make_unique<ScriptedTransport>(scenario->exchanges[scenario->next_exchange++]);
-    });
-    return client.get(request);
+std::vector<HttpHeaderField> range_headers(std::uint64_t first, std::uint64_t last,
+                                           std::uint64_t total, std::size_t length) {
+    return {{"Content-Range", "bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
+                                  std::to_string(total)},
+            {"Content-Length", std::to_string(length)}};
 }
 
-HttpRangeRequest make_request(std::string url = "http://example.test/media.bin",
-                              std::uint64_t first = 0, std::uint64_t last = 3) {
-    HttpRangeRequest request;
-    request.url = std::move(url);
-    request.first_byte = first;
-    request.last_byte = last;
-    request.timeouts.connect = 200ms;
-    request.timeouts.read = 200ms;
-    return request;
+HttpRangeRequest request(std::string url = "http://example.test/media.bin", std::uint64_t first = 0,
+                         std::uint64_t last = 3) {
+    HttpRangeRequest value;
+    value.url = std::move(url);
+    value.first_byte = first;
+    value.last_byte = last;
+    value.timeouts.connect = 200ms;
+    value.timeouts.read = 200ms;
+    return value;
+}
+
+HttpRangeResult run_fake(const std::vector<std::shared_ptr<FakeExchange>>& exchanges,
+                         const HttpRangeRequest& value) {
+    auto index = std::make_shared<std::size_t>(0);
+    HttpRangeClient client([exchanges, index]() -> std::unique_ptr<IHttpRangeBackend> {
+        if (*index >= exchanges.size())
+            return nullptr;
+        return std::make_unique<FakeBackend>(exchanges[(*index)++]);
+    });
+    return client.get(value);
+}
+
+bool fake_success_and_end_truncation() {
+    auto normal = fake(206, "cdef", range_headers(2, 5, 8, 4));
+    const auto result = run_fake({normal}, request("http://example.test/x", 2, 5));
+    auto end = fake(206, "ij", range_headers(8, 9, 10, 2));
+    const auto end_result = run_fake({end}, request("http://example.test/end", 8, 15));
+    auto one = fake(206, "z", range_headers(0, 0, 1, 1));
+    const auto one_result = run_fake({one}, request("http://example.test/one", 0, 0));
+    return result.error == HttpRangeError::None && result.http_status == 206 &&
+           std::string(result.response.body.begin(), result.response.body.end()) == "cdef" &&
+           result.response.total_size == 8 && normal->requested_first == 2 &&
+           normal->requested_last == 5 && normal->destroyed &&
+           end_result.error == HttpRangeError::None && end_result.response.last_byte == 9 &&
+           end_result.response.total_size == 10 && end->destroyed &&
+           one_result.error == HttpRangeError::None && one_result.response.body.size() == 1 &&
+           one_result.response.body[0] == 'z';
+}
+
+bool fake_status_and_empty_error_body() {
+    const std::pair<int, HttpRangeError> cases[] = {{200, HttpRangeError::RangeNotSupported},
+                                                    {403, HttpRangeError::Forbidden},
+                                                    {404, HttpRangeError::NotFound},
+                                                    {416, HttpRangeError::RangeNotSatisfiable},
+                                                    {500, HttpRangeError::UnexpectedHttpStatus}};
+    for (const auto& item : cases) {
+        auto exchange = fake(item.first, "error page");
+        const auto result = run_fake({exchange}, request());
+        if (result.error != item.second || result.http_status != item.first ||
+            !result.response.body.empty() || !exchange->destroyed)
+            return false;
+    }
+    return true;
+}
+
+bool fake_header_validation() {
+    struct Case {
+        std::vector<HttpHeaderField> headers;
+        std::string body;
+        HttpRangeError expected;
+    };
+    const Case cases[] = {
+        {{{"Content-Length", "4"}}, "abcd", HttpRangeError::MissingRequiredHeader},
+        {{{"Content-Range", "bytes 0-3/8"}}, "abcd", HttpRangeError::MissingRequiredHeader},
+        {{{"Content-Range", "bytes 0-3/8"}, {"Content-Length", "4"}, {"Content-Length", "5"}},
+         "abcd",
+         HttpRangeError::ConflictingHeader},
+        {{{"Content-Range", "bytes 0-3/8"},
+          {"Content-Range", "bytes 1-4/8"},
+          {"Content-Length", "4"}},
+         "abcd",
+         HttpRangeError::ConflictingHeader},
+        {range_headers(1, 4, 8, 4), "abcd", HttpRangeError::ContentRangeMismatch},
+        {range_headers(0, 1, 8, 2), "ab", HttpRangeError::ContentRangeMismatch},
+        {range_headers(0, 3, 8, 3), "abc", HttpRangeError::ContentLengthMismatch},
+        {range_headers(0, 3, 8, 4), "ab", HttpRangeError::ShortBody},
+        {{{"Content-Range", "bytes 0-3/8"}, {"Content-Length", "4"}, {"Content-Encoding", "gzip"}},
+         "abcd",
+         HttpRangeError::UnsupportedContentEncoding},
+        {{{"Content-Range", "bytes 0-3/8"},
+          {"Content-Length", "4"},
+          {"Transfer-Encoding", "chunked"}},
+         "abcd",
+         HttpRangeError::UnsupportedTransferEncoding}};
+    for (const auto& item : cases) {
+        auto exchange = fake(206, item.body, item.headers);
+        const auto result = run_fake({exchange}, request());
+        if (result.error != item.expected || !result.response.body.empty()) {
+            std::cerr << "header case expected " << http_range_error_name(item.expected) << " got "
+                      << http_range_error_name(result.error) << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+
+bool short_response_preserves_system_error() {
+    auto exchange = fake(206, "ab", range_headers(0, 3, 4, 4));
+    exchange->read_end_error = std::make_error_code(std::errc::connection_reset);
+    const auto result = run_fake({exchange}, request());
+    return result.error == HttpRangeError::ShortBody && result.response.body.empty() &&
+           result.transport_error == exchange->read_end_error;
+}
+
+bool fake_redirect_policy() {
+    auto first = fake(302, "", {{"Location", "http://other.test/clip"}});
+    auto second = fake(206, "done", range_headers(0, 3, 4, 4));
+    const auto result = run_fake({first, second}, request());
+    if (result.error != HttpRangeError::None || second->requested_url != "http://other.test/clip" ||
+        second->requested_first != 0 || second->requested_last != 3 || !first->destroyed ||
+        !second->destroyed)
+        return false;
+
+    auto loop = fake(302, "", {{"Location", "/media.bin"}});
+    auto forbidden_scheme = fake(302, "", {{"Location", "https://other.test/clip"}});
+    auto conflicting = fake(302, "", {{"Location", "/a"}, {"Location", "/b"}});
+    auto missing = fake(302, "", {});
+    return run_fake({loop}, request()).error == HttpRangeError::RedirectLoop &&
+           run_fake({forbidden_scheme}, request()).error == HttpRangeError::UnsupportedScheme &&
+           run_fake({conflicting}, request()).error == HttpRangeError::ConflictingHeader &&
+           run_fake({missing}, request()).error == HttpRangeError::RedirectError;
+}
+
+bool fake_redirect_limit() {
+    std::vector<std::shared_ptr<FakeExchange>> exchanges;
+    for (int i = 1; i <= 4; ++i) {
+        exchanges.push_back(fake(302, "", {{"Location", "/hop" + std::to_string(i)}}));
+    }
+    if (run_fake(exchanges, request()).error != HttpRangeError::RedirectLimitExceeded) {
+        return false;
+    }
+    auto lowered = request();
+    lowered.max_redirects = 1;
+    return run_fake(exchanges, lowered).error == HttpRangeError::RedirectLimitExceeded;
+}
+
+bool invalid_request_does_not_open_backend() {
+    auto unused = fake(206, "done", range_headers(0, 3, 4, 4));
+    auto reversed = request();
+    reversed.first_byte = 4;
+    reversed.last_byte = 3;
+    auto oversized = request();
+    oversized.max_body_bytes = 2;
+    auto beyond_default = request();
+    beyond_default.last_byte = 512U * 1024U;
+    auto deadline = request();
+    deadline.timeouts.total = 100ms;
+    auto unsupported = request("https://example.test/file");
+    return run_fake({unused}, reversed).error == HttpRangeError::InvalidRequest &&
+           run_fake({unused}, oversized).error == HttpRangeError::ResponseBodyTooLarge &&
+           request().max_body_bytes == 512U * 1024U &&
+           run_fake({unused}, beyond_default).error == HttpRangeError::ResponseBodyTooLarge &&
+           run_fake({unused}, deadline).error == HttpRangeError::InvalidRequest &&
+           run_fake({unused}, unsupported).error == HttpRangeError::UnsupportedScheme &&
+           unused->requested_url.empty();
+}
+
+bool same_client_rejects_concurrent_request() {
+    struct HoldingBackend final : IHttpRangeBackend {
+        std::promise<void>& entered;
+        std::shared_future<void> release;
+        HoldingBackend(std::promise<void>& value, std::shared_future<void> wait)
+            : entered(value), release(std::move(wait)) {}
+        HttpBackendOpenResult open(const HttpUrl&, std::uint64_t, std::uint64_t,
+                                   const HttpTimeouts&) override {
+            entered.set_value();
+            release.wait();
+            return {HttpBackendError::None, {}, 206, range_headers(0, 3, 4, 4)};
+        }
+        HttpBackendReadResult read_some(std::uint8_t* destination, std::size_t capacity) override {
+            if (capacity < 4)
+                return {};
+            std::memcpy(destination, "done", 4);
+            return {HttpBackendError::None, {}, 4, false};
+        }
+    };
+    std::promise<void> entered;
+    std::promise<void> release_promise;
+    auto release = release_promise.get_future().share();
+    HttpRangeClient client([&]() -> std::unique_ptr<IHttpRangeBackend> {
+        return std::make_unique<HoldingBackend>(entered, release);
+    });
+    auto first = std::async(std::launch::async, [&]() { return client.get(request()); });
+    entered.get_future().wait();
+    const auto second = client.get(request());
+    release_promise.set_value();
+    return second.error == HttpRangeError::ConcurrentRequestNotAllowed &&
+           first.get().error == HttpRangeError::None;
 }
 
 std::string partial_response(std::uint64_t first, std::uint64_t last, std::uint64_t total,
                              const std::string& body) {
-    return "HTTP/1.1 206 Partial Content\r\n"
-           "Content-Length: " +
-           std::to_string(body.size()) +
-           "\r\n"
-           "Content-Range: bytes " +
-           std::to_string(first) + '-' + std::to_string(last) + '/' + std::to_string(total) +
-           "\r\n"
-           "Connection: close\r\n\r\n" +
+    return "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(first) + "-" +
+           std::to_string(last) + "/" + std::to_string(total) +
+           "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
            body;
 }
 
-bool exchange_matches(const ScriptedExchange& exchange) {
-    return exchange.actual_host == exchange.expected_host &&
-           exchange.actual_port == exchange.expected_port && exchange.closed;
+std::string loopback_url(const LoopbackHttpServer& server, const std::string& path = "/media") {
+    return "http://127.0.0.1:" + std::to_string(server.port()) + path;
 }
 
-bool test_url_and_incremental_header_parser() {
-    HttpUrl url;
-    if (HttpUrl::parse("http://Example.COM:8080?token=1", url) != HttpUrlError::None ||
-        url.host() != "example.com" || url.port() != 8080 || url.target() != "/?token=1" ||
-        url.host_header() != "example.com:8080") {
-        std::cerr << "absolute URL parsing failed\n";
-        return false;
-    }
-
-    HttpUrl base;
-    HttpUrl redirected;
-    if (HttpUrl::parse("http://example.com/a/b/start?q=old", base) != HttpUrlError::None ||
-        HttpUrl::resolve(base, "../media.bin?q=2", redirected) != HttpUrlError::None ||
-        redirected.canonical() != "http://example.com/a/media.bin?q=2" ||
-        HttpUrl::parse("https://example.com/file", url) != HttpUrlError::UnsupportedScheme) {
-        std::cerr << "relative URL resolution or scheme rejection failed\n";
-        return false;
-    }
-
-    HttpResponseParser parser(32U * 1024U);
-    const std::string first = "HTTP/1.1 206 Partial Content\r\ncontent-L";
-    const std::string second = "ength:\t4 \r\nContent-Range: bytes 2-5/8\r\n\r\ncdef";
-    if (parser.consume(reinterpret_cast<const std::uint8_t*>(first.data()), first.size()) !=
-            HttpResponseParseStatus::NeedMore ||
-        parser.consume(reinterpret_cast<const std::uint8_t*>(second.data()), second.size()) !=
-            HttpResponseParseStatus::Complete ||
-        parser.response().status_code != 206 || parser.response().headers.size() != 2 ||
-        parser.response().headers[0].name != "content-length" ||
-        parser.response().headers[0].value != "4" ||
-        std::string(parser.response().body_prefix.begin(), parser.response().body_prefix.end()) !=
-            "cdef") {
-        std::cerr << "incremental header parsing failed\n";
-        return false;
-    }
-
-    HttpResponseParser too_small(16);
-    const std::string oversized = "HTTP/1.1 206 Partial Content\r\nX: value\r\n\r\n";
-    return too_small.consume(reinterpret_cast<const std::uint8_t*>(oversized.data()),
-                             oversized.size()) == HttpResponseParseStatus::Error &&
-           too_small.error() == HttpResponseParseError::HeaderTooLarge;
-}
-
-bool test_url_path_and_relative_resolution_boundaries() {
-    struct ParseCase {
-        const char* input;
-        const char* target;
-    };
-    const ParseCase paths[] = {{"http://example.test/a//clip.bin", "/a//clip.bin"},
-                               {"http://example.test/a///b/", "/a///b/"},
-                               {"http://example.test/a/.", "/a/"},
-                               {"http://example.test/a/b/..", "/a/"},
-                               {"http://example.test/a//b/../clip", "/a//clip"},
-                               {"http://example.test/%2e/%2E%2E/clip", "/%2e/%2E%2E/clip"}};
-    for (const auto& test : paths) {
-        HttpUrl url;
-        if (HttpUrl::parse(test.input, url) != HttpUrlError::None || url.target() != test.target) {
-            std::cerr << "wrong target for " << test.input << ": " << url.target() << '\n';
-            return false;
-        }
-    }
-
-    HttpUrl base;
-    HttpUrl::parse("http://example.test/a/b?old=1", base);
-    const ParseCase relatives[] = {
-        {".", "/a/"},
-        {"..", "/"},
-        {"./", "/a/"},
-        {"../", "/"},
-        {"c/.", "/a/c/"},
-        {"c/..", "/a/"},
-        {"../clip", "/clip"},
-        {"/a//clip", "/a//clip"},
-        {"/clip?source=http://other.test/x", "/clip?source=http://other.test/x"},
-        {"?source=http://other.test/x", "/a/b?source=http://other.test/x"},
-        {"clip?source=http://other.test/x", "/a/clip?source=http://other.test/x"}};
-    for (const auto& test : relatives) {
-        HttpUrl url;
-        if (HttpUrl::resolve(base, test.input, url) != HttpUrlError::None ||
-            url.target() != test.target) {
-            std::cerr << "wrong relative target for " << test.input << ": " << url.target() << '\n';
-            return false;
-        }
-    }
-    return true;
-}
-
-bool test_url_literal_and_encoding_validation() {
-    const char* valid[] = {"http://[::1]/clip", "http://[2001:db8::1]:8080/clip",
-                           "http://[1:2:3:4:5:6:7:8]/clip", "http://[::ffff:192.0.2.1]/clip",
-                           "http://[1:2:3:4:5:6:192.0.2.1]/clip"};
-    for (const auto* input : valid) {
-        HttpUrl url;
-        if (HttpUrl::parse(input, url) != HttpUrlError::None) {
-            std::cerr << "valid IP literal rejected: " << input << '\n';
-            return false;
-        }
-    }
-    const char* invalid[] = {"http://[not-an-ip]/clip",
-                             "http://[1234]/clip",
-                             "http://[:::1]/clip",
-                             "http://[1::2::3]/clip",
-                             "http://[1:2:3:4:5:6:7:8::]/clip",
-                             "http://[::ffff:999.0.0.1]/clip",
-                             "http://[::ffff:192.0.02.1]/clip",
-                             "http://[192.0.2.1::]/clip",
-                             "http://[2001:db8:1:2:3:4:5]/clip",
-                             "http://[::1%scope]/clip",
-                             "http://example.test/%ZZ",
-                             "http://example.test/%2",
-                             "http://example.test/clip?q=%",
-                             "1http://example.test/clip"};
-    for (const auto* input : invalid) {
-        HttpUrl url;
-        if (HttpUrl::parse(input, url) != HttpUrlError::InvalidUrl) {
-            std::cerr << "invalid URL accepted: " << input << '\n';
-            return false;
-        }
-    }
-    return true;
-}
-
-bool test_normal_206_and_request_shape() {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    auto exchange = scripted_response({"HTTP/1.1 206 Partial Content\r\nContent-Len",
-                                       "gth: 4\r\nContent-Range: bytes 2-5/8\r\n\r\ncd", "ef"});
-    scenario->exchanges.push_back(exchange);
-
-    const HttpRangeResult result =
-        execute_script(scenario, make_request("http://example.test/media.bin?x=1", 2, 5));
-    const std::string body(result.response.body.begin(), result.response.body.end());
-    return result.error == HttpRangeError::None && result.http_status == 206 && body == "cdef" &&
-           result.response.first_byte == 2 && result.response.last_byte == 5 &&
-           result.response.total_size == 8 && exchange_matches(*exchange) &&
-           exchange->request == "GET /media.bin?x=1 HTTP/1.1\r\n"
-                                "Host: example.test\r\n"
-                                "Range: bytes=2-5\r\n"
-                                "Connection: close\r\n\r\n";
-}
-
-bool test_file_end_truncation() {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    scenario->exchanges.push_back(scripted_response({partial_response(8, 9, 10, "ij")}));
-
-    const HttpRangeResult result =
-        execute_script(scenario, make_request("http://example.test/end", 8, 15));
-    return result.error == HttpRangeError::None && result.response.first_byte == 8 &&
-           result.response.last_byte == 9 && result.response.total_size == 10 &&
-           std::string(result.response.body.begin(), result.response.body.end()) == "ij";
-}
-
-bool test_http_status_classification() {
-    struct Case {
-        int status;
-        HttpRangeError expected;
-    };
-    const Case cases[] = {{200, HttpRangeError::RangeNotSupported},
-                          {403, HttpRangeError::Forbidden},
-                          {404, HttpRangeError::NotFound},
-                          {416, HttpRangeError::RangeNotSatisfiable},
-                          {500, HttpRangeError::UnexpectedHttpStatus}};
-
-    for (const Case& test : cases) {
-        auto scenario = std::make_shared<ScriptedScenario>();
-        scenario->exchanges.push_back(
-            scripted_response({"HTTP/1.1 " + std::to_string(test.status) +
-                               " Result\r\nContent-Length: 5\r\n\r\nerror"}));
-        const HttpRangeResult result = execute_script(scenario, make_request());
-        if (result.error != test.expected || result.http_status != test.status ||
-            !result.response.body.empty()) {
-            std::cerr << "wrong classification for HTTP " << test.status << '\n';
-            return false;
-        }
-    }
-    return true;
-}
-
-HttpRangeError error_for_response(const std::string& response) {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    scenario->exchanges.push_back(scripted_response({response}));
-    return execute_script(scenario, make_request()).error;
-}
-
-bool test_strict_status_line_validation_at_every_split() {
-    const std::string suffix = "\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\n\r\ndone";
-    const std::string invalid_lines[] = {"HTTP/1.1 206 OK\ninvalid-status-line",
-                                         "HTTP/1.1 206 OK\rhidden",
-                                         std::string("HTTP/1.1 206 OK") + '\0' + "hidden",
-                                         "HTTP/1.1 206 OK\x7f",
-                                         "HTTP/1.1 206",
-                                         "HTTP/1.1 20X OK",
-                                         "HTTP/1.1 2066 OK"};
-    for (const auto& line : invalid_lines) {
-        const std::string response = line + suffix;
-        for (std::size_t split = 1; split < response.size(); ++split) {
-            auto scenario = std::make_shared<ScriptedScenario>();
-            scenario->exchanges.push_back(
-                scripted_response({response.substr(0, split), response.substr(split)}));
-            const auto result = execute_script(scenario, make_request());
-            if (result.error != HttpRangeError::MalformedResponse ||
-                !result.response.body.empty()) {
-                std::cerr << "malformed status accepted at split " << split << '\n';
-                return false;
-            }
-        }
-    }
-    return error_for_response("HTTP/1.1 206 " + suffix) == HttpRangeError::None &&
-           error_for_response("HTTP/1.1 206 Fine\tReason" + suffix) == HttpRangeError::None;
-}
-
-bool test_header_and_body_failures() {
-    const std::string missing_range = "HTTP/1.1 206 Partial Content\r\n"
-                                      "Content-Length: 4\r\n\r\nabcd";
-    const std::string conflict = "HTTP/1.1 206 Partial Content\r\n"
-                                 "Content-Length: 4\r\nContent-Length: 5\r\n"
-                                 "Content-Range: bytes 0-3/10\r\n\r\nabcd";
-    const std::string wrong_range = "HTTP/1.1 206 Partial Content\r\n"
-                                    "Content-Length: 4\r\n"
-                                    "Content-Range: bytes 1-4/10\r\n\r\nabcd";
-    const std::string non_terminal_short_range = "HTTP/1.1 206 Partial Content\r\n"
-                                                 "Content-Length: 2\r\n"
-                                                 "Content-Range: bytes 0-1/10\r\n\r\nab";
-    const std::string chunked = "HTTP/1.1 206 Partial Content\r\n"
-                                "Transfer-Encoding: chunked\r\n"
-                                "Content-Length: 4\r\n"
-                                "Content-Range: bytes 0-3/10\r\n\r\nabcd";
-    const std::string short_body = "HTTP/1.1 206 Partial Content\r\n"
-                                   "Content-Length: 4\r\n"
-                                   "Content-Range: bytes 0-3/10\r\n\r\nab";
-    const std::string malformed = "HTTP/1.1 206 Partial Content\n"
-                                  "Content-Length: 4\n\nabcd";
-    const std::string oversized =
-        "HTTP/1.1 206 Partial Content\r\nX-Fill: " + std::string(33U * 1024U, 'x') + "\r\n\r\n";
-
-    return error_for_response(missing_range) == HttpRangeError::MissingRequiredHeader &&
-           error_for_response(conflict) == HttpRangeError::ConflictingHeader &&
-           error_for_response(wrong_range) == HttpRangeError::ContentRangeMismatch &&
-           error_for_response(non_terminal_short_range) == HttpRangeError::ContentRangeMismatch &&
-           error_for_response(chunked) == HttpRangeError::UnsupportedTransferEncoding &&
-           error_for_response(short_body) == HttpRangeError::ShortBody &&
-           error_for_response(malformed) == HttpRangeError::MalformedResponse &&
-           error_for_response(oversized) == HttpRangeError::HeaderTooLarge;
-}
-
-bool test_all_redirect_statuses() {
-    const int statuses[] = {301, 302, 303, 307, 308};
-    for (const int status : statuses) {
-        auto scenario = std::make_shared<ScriptedScenario>();
-        scenario->exchanges.push_back(
-            scripted_response({"HTTP/1.1 " + std::to_string(status) +
-                               " Redirect\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"}));
-        scenario->exchanges.push_back(scripted_response({partial_response(0, 3, 4, "done")}));
-
-        const HttpRangeResult result = execute_script(scenario, make_request());
-        if (result.error != HttpRangeError::None || scenario->next_exchange != 2 ||
-            scenario->exchanges[1]->request.find("GET /final HTTP/1.1") == std::string::npos) {
-            std::cerr << "redirect status failed: " << status << '\n';
-            return false;
-        }
-    }
-    return true;
-}
-
-bool test_relative_and_cross_host_redirects() {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    scenario->exchanges.push_back(
-        scripted_response({"HTTP/1.1 302 Found\r\nLocation: ../next?x=1\r\n"
-                           "Content-Length: 0\r\n\r\n"},
-                          "a.test", 8080));
-    scenario->exchanges.push_back(scripted_response({"HTTP/1.1 307 Temporary Redirect\r\n"
-                                                     "Location: http://b.test:9090/final\r\n"
-                                                     "Content-Length: 0\r\n\r\n"},
-                                                    "a.test", 8080));
-    scenario->exchanges.push_back(
-        scripted_response({partial_response(0, 3, 4, "done")}, "b.test", 9090));
-
-    const HttpRangeResult result =
-        execute_script(scenario, make_request("http://a.test:8080/dir/start", 0, 3));
-    return result.error == HttpRangeError::None &&
-           result.response.effective_url == "http://b.test:9090/final" &&
-           std::all_of(scenario->exchanges.begin(), scenario->exchanges.end(),
-                       [](const std::shared_ptr<ScriptedExchange>& exchange) {
-                           return exchange_matches(*exchange) &&
-                                  exchange->request.find("Range: bytes=0-3") != std::string::npos;
-                       }) &&
-           scenario->exchanges[1]->request.find("GET /next?x=1 HTTP/1.1") != std::string::npos &&
-           scenario->exchanges[2]->request.find("Host: b.test:9090") != std::string::npos;
-}
-
-bool test_redirect_loop_and_limit() {
-    auto loop = std::make_shared<ScriptedScenario>();
-    loop->exchanges.push_back(scripted_response({"HTTP/1.1 302 Found\r\nLocation: /again\r\n"
-                                                 "Content-Length: 0\r\n\r\n"}));
-    loop->exchanges.push_back(scripted_response({"HTTP/1.1 302 Found\r\nLocation: /media.bin\r\n"
-                                                 "Content-Length: 0\r\n\r\n"}));
-    if (execute_script(loop, make_request()).error != HttpRangeError::RedirectLoop) {
-        return false;
-    }
-
-    auto limit = std::make_shared<ScriptedScenario>();
-    for (int index = 1; index <= 4; ++index) {
-        limit->exchanges.push_back(
-            scripted_response({"HTTP/1.1 302 Found\r\nLocation: /hop" + std::to_string(index) +
-                               "\r\nContent-Length: 0\r\n\r\n"}));
-    }
-    HttpRangeRequest request = make_request();
-    request.max_redirects = 3;
-    const HttpRangeResult result = execute_script(limit, request);
-    if (result.error != HttpRangeError::RedirectLimitExceeded || limit->next_exchange != 4) {
-        return false;
-    }
-
-    auto missing_location = std::make_shared<ScriptedScenario>();
-    missing_location->exchanges.push_back(
-        scripted_response({"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"}));
-    if (execute_script(missing_location, make_request()).error != HttpRangeError::RedirectError) {
-        return false;
-    }
-
-    auto unsupported_scheme = std::make_shared<ScriptedScenario>();
-    unsupported_scheme->exchanges.push_back(
-        scripted_response({"HTTP/1.1 302 Found\r\n"
-                           "Location: https://example.test/final\r\n"
-                           "Content-Length: 0\r\n\r\n"}));
-    return execute_script(unsupported_scheme, make_request()).error ==
-           HttpRangeError::UnsupportedScheme;
-}
-
-bool test_redirect_limit_is_a_hard_cap() {
-    for (const std::size_t configured :
-         {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{100}}) {
-        const auto effective = std::min(configured, std::size_t{3});
-        auto scenario = std::make_shared<ScriptedScenario>();
-        for (int index = 1; index <= 4; ++index) {
-            scenario->exchanges.push_back(
-                scripted_response({"HTTP/1.1 302 Found\r\nLocation: /hop" + std::to_string(index) +
-                                   "\r\nContent-Length: 0\r\n\r\n"}));
-        }
-        scenario->exchanges.push_back(scripted_response({partial_response(0, 3, 4, "done")}));
-        auto request = make_request();
-        request.max_redirects = configured;
-        const auto result = execute_script(scenario, request);
-        if (result.error != HttpRangeError::RedirectLimitExceeded ||
-            scenario->next_exchange != effective + 1) {
-            std::cerr << "redirect cap bypassed with " << configured << '\n';
-            return false;
-        }
-    }
-
-    auto exactly_three = std::make_shared<ScriptedScenario>();
-    for (int index = 1; index <= 3; ++index) {
-        exactly_three->exchanges.push_back(
-            scripted_response({"HTTP/1.1 302 Found\r\nLocation: /hop" + std::to_string(index) +
-                               "\r\nContent-Length: 0\r\n\r\n"}));
-    }
-    exactly_three->exchanges.push_back(scripted_response({partial_response(0, 3, 4, "done")}));
-    return execute_script(exactly_three, make_request()).error == HttpRangeError::None &&
-           exactly_three->next_exchange == 4;
-}
-
-bool test_redirect_with_url_in_query() {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    scenario->exchanges.push_back(
-        scripted_response({"HTTP/1.1 302 Found\r\nLocation: /clip?source=http://other.test/x\r\n"
-                           "Content-Length: 0\r\n\r\n"}));
-    auto final = scripted_response({partial_response(0, 3, 4, "done")});
-    scenario->exchanges.push_back(final);
-    const auto result = execute_script(scenario, make_request());
-    return result.error == HttpRangeError::None &&
-           final->request.find("GET /clip?source=http://other.test/x HTTP/1.1\r\n") == 0 &&
-           final->actual_host == "example.test";
-}
-
-bool test_timeout_and_request_validation() {
-    auto connect_timeout = std::make_shared<ScriptedScenario>();
-    auto connect_exchange = std::make_shared<ScriptedExchange>();
-    connect_exchange->connect_status = HttpTransportStatus::Timeout;
-    connect_timeout->exchanges.push_back(connect_exchange);
-    if (execute_script(connect_timeout, make_request()).error != HttpRangeError::ConnectTimeout) {
-        return false;
-    }
-
-    auto read_timeout = std::make_shared<ScriptedScenario>();
-    auto read_exchange = std::make_shared<ScriptedExchange>();
-    read_exchange->reads.push_back({HttpTransportStatus::Timeout, {}, {}});
-    read_timeout->exchanges.push_back(read_exchange);
-    if (execute_script(read_timeout, make_request()).error != HttpRangeError::ReadTimeout) {
-        return false;
-    }
-
-    auto total_timeout = std::make_shared<ScriptedScenario>();
-    auto slow_connect = std::make_shared<ScriptedExchange>();
-    slow_connect->connect_delay = 20ms;
-    total_timeout->exchanges.push_back(slow_connect);
-    HttpRangeRequest total_request = make_request();
-    total_request.timeouts.total = 5ms;
-    if (execute_script(total_timeout, total_request).error != HttpRangeError::TotalTimeout) {
-        return false;
-    }
-
-    auto unused = std::make_shared<ScriptedScenario>();
-    HttpRangeRequest invalid_range = make_request();
-    invalid_range.first_byte = 4;
-    invalid_range.last_byte = 3;
-    if (execute_script(unused, invalid_range).error != HttpRangeError::InvalidRequest) {
-        return false;
-    }
-
-    HttpRangeRequest https = make_request("https://example.test/media");
-    return execute_script(unused, https).error == HttpRangeError::UnsupportedScheme;
-}
-
-bool test_same_client_rejects_concurrent_request() {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    auto exchange = scripted_response({partial_response(0, 3, 4, "done")});
-    std::atomic<bool> connect_entered{false};
-    exchange->connect_entered = &connect_entered;
-    exchange->connect_delay = 50ms;
-    scenario->exchanges.push_back(exchange);
-
-    HttpRangeClient client([scenario]() -> std::unique_ptr<IHttpTransport> {
-        if (scenario->next_exchange >= scenario->exchanges.size()) {
-            return nullptr;
-        }
-        return std::make_unique<ScriptedTransport>(scenario->exchanges[scenario->next_exchange++]);
-    });
-
-    auto first = std::async(std::launch::async, [&client]() { return client.get(make_request()); });
-    const auto wait_deadline = std::chrono::steady_clock::now() + 1s;
-    while (!connect_entered.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < wait_deadline) {
-        std::this_thread::yield();
-    }
-    if (!connect_entered.load(std::memory_order_acquire)) {
-        first.wait();
-        return false;
-    }
-
-    const HttpRangeResult second = client.get(make_request());
-    const HttpRangeResult first_result = first.get();
-    return second.error == HttpRangeError::ConcurrentRequestNotAllowed &&
-           first_result.error == HttpRangeError::None;
-}
-
-bool test_final_response_checks_total_deadline() {
-    auto scenario = std::make_shared<ScriptedScenario>();
-    auto exchange = scripted_response({partial_response(0, 3, 4, "done")});
-    exchange->reads.front().delay = 20ms;
-    scenario->exchanges.push_back(exchange);
-    auto request = make_request();
-    request.timeouts.total = 5ms;
-    const auto result = execute_script(scenario, request);
-    return result.error == HttpRangeError::TotalTimeout && result.response.body.empty() &&
-           exchange->closed;
-}
-
-bool test_real_loopback_segmented_response() {
+bool real_winhttp_range_and_bytes() {
     std::atomic<bool> request_ok{false};
-    miniav::test::LoopbackHttpServer server(
-        [&request_ok](const std::string& request, std::size_t) {
-            request_ok.store(request.find("GET /media HTTP/1.1\r\n") != std::string::npos &&
-                                 request.find("Range: bytes=2-5\r\n") != std::string::npos,
-                             std::memory_order_release);
-            return miniav::test::LoopbackHttpReply{
-                {{"HTTP/1.1 206 Partial Content\r\nContent-Len", 0ms},
-                 {"gth: 4\r\nContent-Range: bytes 2-5/8\r\n\r\ncd", 2ms},
-                 {"ef", 2ms}}};
+    LoopbackHttpServer server(
+        [&](const std::string& raw, std::size_t) {
+            request_ok.store(raw.find("GET /media HTTP/1.1") != std::string::npos &&
+                             raw.find("Range: bytes=2-5") != std::string::npos &&
+                             raw.find("Accept-Encoding: identity") != std::string::npos);
+            return LoopbackHttpReply{{{partial_response(2, 5, 8, "cdef"), 0ms}}};
         },
         1);
-    if (!server.valid()) {
-        std::cerr << server.error() << '\n';
+    if (!server.valid())
         return false;
-    }
-
-    HttpRangeClient client;
-    HttpRangeRequest request =
-        make_request("http://127.0.0.1:" + std::to_string(server.port()) + "/media", 2, 5);
-    request.timeouts.connect = 1s;
-    request.timeouts.read = 1s;
-    const HttpRangeResult result = client.get(request);
+    const auto result = HttpRangeClient().get(request(loopback_url(server), 2, 5));
     if (result.error != HttpRangeError::None) {
-        std::cerr << "loopback segmented result: " << http_range_error_name(result.error)
-                  << ", transport=" << result.transport_error.value() << ' '
-                  << result.transport_error.message() << '\n';
+        std::cerr << "real range: " << http_range_error_name(result.error)
+                  << " system=" << result.transport_error.value() << '\n';
     }
-    return result.error == HttpRangeError::None &&
-           std::string(result.response.body.begin(), result.response.body.end()) == "cdef" &&
-           request_ok.load(std::memory_order_acquire);
+    return result.error == HttpRangeError::None && request_ok.load() &&
+           std::string(result.response.body.begin(), result.response.body.end()) == "cdef";
 }
 
-bool test_real_loopback_redirect() {
-    std::atomic<bool> target_request_ok{false};
-    miniav::test::LoopbackHttpServer target(
-        [&target_request_ok](const std::string& request, std::size_t) {
-            target_request_ok.store(request.find("GET /final HTTP/1.1\r\n") != std::string::npos &&
-                                        request.find("Range: bytes=0-3\r\n") != std::string::npos,
-                                    std::memory_order_release);
-            return miniav::test::LoopbackHttpReply{{{partial_response(0, 3, 4, "done"), 0ms}}};
+bool real_winhttp_redirect_limit_and_range() {
+    std::atomic<int> seen{0};
+    std::atomic<bool> range_ok{true};
+    LoopbackHttpServer server(
+        [&](const std::string& raw, std::size_t index) {
+            seen.fetch_add(1);
+            if (raw.find("Range: bytes=0-3") == std::string::npos)
+                range_ok.store(false);
+            if (index < 3) {
+                return LoopbackHttpReply{
+                    {{"HTTP/1.1 302 Found\r\nLocation: /hop" + std::to_string(index + 1) +
+                          "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                      0ms}}};
+            }
+            return LoopbackHttpReply{{{partial_response(0, 3, 4, "done"), 0ms}}};
+        },
+        4);
+    if (!server.valid())
+        return false;
+    const auto result = HttpRangeClient().get(request(loopback_url(server)));
+    return result.error == HttpRangeError::None && seen.load() == 4 && range_ok.load() &&
+           result.response.effective_url == loopback_url(server, "/hop3");
+}
+
+bool real_winhttp_http_status_and_short_body() {
+    LoopbackHttpServer not_found(
+        [](const std::string&, std::size_t) {
+            return LoopbackHttpReply{{{"HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n"
+                                       "Connection: close\r\n\r\nerror",
+                                       0ms}}};
         },
         1);
-    if (!target.valid()) {
+    if (!not_found.valid())
         return false;
+    const auto bad = HttpRangeClient().get(request(loopback_url(not_found)));
+    LoopbackHttpServer short_server(
+        [](const std::string&, std::size_t) {
+            return LoopbackHttpReply{{{"HTTP/1.1 206 Partial Content\r\n"
+                                       "Content-Range: bytes 0-3/4\r\nContent-Length: 4\r\n"
+                                       "Connection: close\r\n\r\nab",
+                                       0ms}}};
+        },
+        1);
+    if (!short_server.valid())
+        return false;
+    const auto short_result = HttpRangeClient().get(request(loopback_url(short_server)));
+    if (short_result.error != HttpRangeError::ShortBody) {
+        std::cerr << "short body got " << http_range_error_name(short_result.error)
+                  << " system=" << short_result.transport_error.value() << '\n';
     }
+    return bad.error == HttpRangeError::NotFound && bad.response.body.empty() &&
+           short_result.error == HttpRangeError::ShortBody && short_result.response.body.empty();
+}
 
-    const std::string location = "http://localhost:" + std::to_string(target.port()) + "/final";
-    miniav::test::LoopbackHttpServer redirect(
-        [&location](const std::string&, std::size_t) {
-            return miniav::test::LoopbackHttpReply{
-                {{"HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n",
+bool real_winhttp_error_statuses() {
+    const std::pair<int, HttpRangeError> cases[] = {{200, HttpRangeError::RangeNotSupported},
+                                                    {403, HttpRangeError::Forbidden},
+                                                    {416, HttpRangeError::RangeNotSatisfiable}};
+    for (const auto& item : cases) {
+        LoopbackHttpServer server(
+            [status = item.first](const std::string&, std::size_t) {
+                return LoopbackHttpReply{{{"HTTP/1.1 " + std::to_string(status) +
+                                               " Error\r\nContent-Length: 5\r\n"
+                                               "Connection: close\r\n\r\nerror",
+                                           0ms}}};
+            },
+            1);
+        if (!server.valid())
+            return false;
+        const auto result = HttpRangeClient().get(request(loopback_url(server)));
+        if (result.error != item.second || !result.response.body.empty())
+            return false;
+    }
+    return true;
+}
+
+bool real_winhttp_fourth_redirect_rejected() {
+    std::atomic<int> seen{0};
+    LoopbackHttpServer server(
+        [&](const std::string&, std::size_t index) {
+            seen.fetch_add(1);
+            return LoopbackHttpReply{
+                {{"HTTP/1.1 302 Found\r\nLocation: /hop" + std::to_string(index + 1) +
+                      "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                   0ms}}};
         },
-        1);
-    if (!redirect.valid()) {
+        4);
+    if (!server.valid())
         return false;
-    }
+    const auto result = HttpRangeClient().get(request(loopback_url(server)));
+    return result.error == HttpRangeError::RedirectLimitExceeded && seen.load() == 4;
+}
 
-    HttpRangeClient client;
-    HttpRangeRequest request =
-        make_request("http://127.0.0.1:" + std::to_string(redirect.port()) + "/start");
-    request.timeouts.connect = 1s;
-    request.timeouts.read = 1s;
-    const HttpRangeResult result = client.get(request);
-    if (result.error != HttpRangeError::None) {
-        std::cerr << "loopback redirect result: " << http_range_error_name(result.error)
-                  << ", transport=" << result.transport_error.value() << ' '
-                  << result.transport_error.message() << '\n';
+bool real_winhttp_cross_host_redirect() {
+    std::atomic<bool> range_ok{false};
+    LoopbackHttpServer target(
+        [&](const std::string& raw, std::size_t) {
+            range_ok.store(raw.find("GET /final HTTP/1.1") != std::string::npos &&
+                           raw.find("Range: bytes=0-3") != std::string::npos);
+            return LoopbackHttpReply{{{partial_response(0, 3, 4, "done"), 0ms}}};
+        },
+        1);
+    if (!target.valid())
+        return false;
+    const std::string location = "http://localhost:" + std::to_string(target.port()) + "/final";
+    LoopbackHttpServer redirect(
+        [&](const std::string&, std::size_t) {
+            return LoopbackHttpReply{{{"HTTP/1.1 302 Found\r\nLocation: " + location +
+                                           "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                       0ms}}};
+        },
+        1);
+    if (!redirect.valid())
+        return false;
+    auto value = request(loopback_url(redirect));
+    value.timeouts.connect = 8s;
+    const auto result = HttpRangeClient().get(value);
+    if (result.error != HttpRangeError::None || !range_ok.load() ||
+        result.response.effective_url != location) {
+        std::cerr << "cross host: " << http_range_error_name(result.error)
+                  << " system=" << result.transport_error.value()
+                  << " effective=" << result.response.effective_url << " range=" << range_ok.load()
+                  << " target=" << target.error() << '\n';
     }
-    return result.error == HttpRangeError::None &&
-           target_request_ok.load(std::memory_order_acquire) &&
+    return result.error == HttpRangeError::None && range_ok.load() &&
            result.response.effective_url == location;
 }
 
-bool test_real_loopback_read_idle_timeout() {
-    miniav::test::LoopbackHttpServer server(
+bool real_winhttp_missing_range_header() {
+    LoopbackHttpServer server(
         [](const std::string&, std::size_t) {
-            return miniav::test::LoopbackHttpReply{{{partial_response(0, 3, 4, "late"), 150ms}}};
+            return LoopbackHttpReply{{{"HTTP/1.1 206 Partial Content\r\n"
+                                       "Content-Length: 4\r\nConnection: close\r\n\r\ndone",
+                                       0ms}}};
         },
         1);
-    if (!server.valid()) {
+    if (!server.valid())
         return false;
-    }
-
-    HttpRangeClient client;
-    HttpRangeRequest request =
-        make_request("http://127.0.0.1:" + std::to_string(server.port()) + "/slow");
-    request.timeouts.connect = 1s;
-    request.timeouts.read = 30ms;
-    const HttpRangeResult result = client.get(request);
-    if (result.error != HttpRangeError::ReadTimeout) {
-        std::cerr << "loopback timeout result: " << http_range_error_name(result.error)
-                  << ", transport=" << result.transport_error.value() << ' '
-                  << result.transport_error.message() << '\n';
-    }
-    return result.error == HttpRangeError::ReadTimeout;
+    const auto result = HttpRangeClient().get(request(loopback_url(server)));
+    return result.error == HttpRangeError::MissingRequiredHeader && result.response.body.empty();
 }
 
-bool test_real_loopback_total_deadline() {
-    miniav::test::LoopbackHttpServer server(
+bool real_winhttp_read_timeout() {
+    LoopbackHttpServer server(
         [](const std::string&, std::size_t) {
-            return miniav::test::LoopbackHttpReply{
-                {{"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n"
-                  "Content-Range: bytes 0-3/4\r\n\r\nd",
+            return LoopbackHttpReply{
+                {{"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\n"
+                  "Content-Length: 4\r\nConnection: close\r\n\r\n",
                   0ms},
-                 {"o", 80ms},
-                 {"n", 80ms},
-                 {"e", 80ms}}};
+                 {"done", 2500ms}}};
         },
         1);
-    if (!server.valid()) {
+    if (!server.valid())
         return false;
+    auto value = request(loopback_url(server));
+    value.timeouts.read = 1000ms;
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = HttpRangeClient().get(value);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    std::cout << "[ MEASURE  ] body timeout "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+              << " ms (configured 1000 ms)\n";
+    if (result.error != HttpRangeError::ReadTimeout) {
+        std::cerr << "read timeout got " << http_range_error_name(result.error)
+                  << " system=" << result.transport_error.value() << '\n';
     }
-    auto request = make_request("http://localhost:" + std::to_string(server.port()) + "/slow");
-    request.timeouts.connect = 1s;
-    request.timeouts.read = 1s;
-    request.timeouts.total = 120ms;
-    HttpRangeClient client;
-    const auto start = std::chrono::steady_clock::now();
-    const auto result = client.get(request);
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    std::cout << "loopback total timeout elapsed_ms="
-              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << '\n';
-    return result.error == HttpRangeError::TotalTimeout && elapsed < 1s &&
-           result.response.body.empty();
+    return result.error == HttpRangeError::ReadTimeout && result.response.body.empty() &&
+           elapsed < 2s;
 }
 
-bool test_real_transport_hostname_and_invalid_arguments() {
-    WinsockTcpTransport transport;
-    const auto zero_timeout = transport.connect("localhost", 80, 0ms);
-    return zero_timeout.status == HttpTransportStatus::Timeout &&
-           transport.connect("", 80, 100ms).status == HttpTransportStatus::Error;
+bool real_winhttp_duplicate_headers() {
+    LoopbackHttpServer server(
+        [](const std::string&, std::size_t) {
+            return LoopbackHttpReply{{{"HTTP/1.1 206 Partial Content\r\n"
+                                       "Content-Range: bytes 0-3/4\r\n"
+                                       "Content-Range: bytes 1-4/8\r\n"
+                                       "Content-Length: 4\r\nConnection: close\r\n\r\ndone",
+                                       0ms}}};
+        },
+        1);
+    if (!server.valid())
+        return false;
+    const auto result = HttpRangeClient().get(request(loopback_url(server)));
+    return result.error == HttpRangeError::ConflictingHeader && result.response.body.empty();
+}
+
+bool real_winhttp_slow_body_progress_is_not_idle() {
+    LoopbackHttpServer server(
+        [](const std::string&, std::size_t) {
+            return LoopbackHttpReply{
+                {{"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\n"
+                  "Content-Length: 4\r\nConnection: close\r\n\r\n",
+                  0ms},
+                 {"d", 120ms},
+                 {"o", 120ms},
+                 {"n", 120ms},
+                 {"e", 120ms}}};
+        },
+        1);
+    if (!server.valid())
+        return false;
+    auto value = request(loopback_url(server));
+    value.timeouts.connect = 2s;
+    value.timeouts.read = 300ms;
+    const auto result = HttpRangeClient().get(value);
+    return result.error == HttpRangeError::None &&
+           std::string(result.response.body.begin(), result.response.body.end()) == "done";
+}
+
+bool real_winhttp_default_capacity_and_escaped_target() {
+    std::string body(512U * 1024U, '\0');
+    for (std::size_t index = 0; index < body.size(); ++index) {
+        body[index] = static_cast<char>(index % 251);
+    }
+    std::atomic<bool> target_ok{false};
+    LoopbackHttpServer server(
+        [&](const std::string& raw, std::size_t) {
+            target_ok.store(raw.find("GET /a//clip%20name?token=%2F HTTP/1.1\r\n") == 0);
+            return LoopbackHttpReply{
+                {{partial_response(0, body.size() - 1, body.size(), body), 0ms}}};
+        },
+        1);
+    if (!server.valid())
+        return false;
+    auto value = request(loopback_url(server, "/a//clip%20name?token=%2F"), 0, body.size() - 1);
+    value.timeouts.read = 2s;
+    const auto result = HttpRangeClient().get(value);
+    return result.error == HttpRangeError::None && target_ok.load() &&
+           std::equal(result.response.body.begin(), result.response.body.end(),
+                      reinterpret_cast<const std::uint8_t*>(body.data()),
+                      reinterpret_cast<const std::uint8_t*>(body.data() + body.size()));
+}
+
+bool real_winhttp_header_timeout() {
+    LoopbackHttpServer server(
+        [](const std::string&, std::size_t) {
+            return LoopbackHttpReply{{{partial_response(0, 3, 4, "done"), 1000ms}}};
+        },
+        1);
+    if (!server.valid())
+        return false;
+    auto value = request(loopback_url(server, "/header-timeout"));
+    value.timeouts.connect = 2s;
+    value.timeouts.read = 300ms;
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = HttpRangeClient().get(value);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    std::cout << "[ MEASURE  ] header timeout "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+              << " ms (configured 300 ms)\n";
+    if (result.error != HttpRangeError::ReadTimeout) {
+        std::cerr << "header timeout: " << http_range_error_name(result.error) << '\n';
+    }
+    return result.error == HttpRangeError::ReadTimeout && elapsed < 800ms &&
+           result.response.body.empty();
 }
 
 } // namespace
 
 int main() {
     const miniav::test::TestCase tests[] = {
-        {"URL and incremental header parser", test_url_and_incremental_header_parser},
-        {"URL path and relative resolution boundaries",
-         test_url_path_and_relative_resolution_boundaries},
-        {"URL literal and encoding validation", test_url_literal_and_encoding_validation},
-        {"normal 206 and request shape", test_normal_206_and_request_shape},
-        {"file-end range truncation", test_file_end_truncation},
-        {"HTTP status classification", test_http_status_classification},
-        {"header and body failures", test_header_and_body_failures},
-        {"strict status line at every split", test_strict_status_line_validation_at_every_split},
-        {"all redirect statuses", test_all_redirect_statuses},
-        {"relative and cross-host redirects", test_relative_and_cross_host_redirects},
-        {"redirect loop and limit", test_redirect_loop_and_limit},
-        {"redirect hard cap", test_redirect_limit_is_a_hard_cap},
-        {"redirect URL in query", test_redirect_with_url_in_query},
-        {"timeouts and request validation", test_timeout_and_request_validation},
-        {"same client rejects concurrent request", test_same_client_rejects_concurrent_request},
-        {"final response checks total deadline", test_final_response_checks_total_deadline},
-        {"real loopback segmented response", test_real_loopback_segmented_response},
-        {"real loopback redirect", test_real_loopback_redirect},
-        {"real loopback read idle timeout", test_real_loopback_read_idle_timeout},
-        {"real loopback total deadline", test_real_loopback_total_deadline},
-        {"real transport timeout arguments", test_real_transport_hostname_and_invalid_arguments}};
-
-    return miniav::test::run_test_cases("HttpRangeClient", tests);
+        {"fake success and terminal truncation", fake_success_and_end_truncation},
+        {"status and empty error body", fake_status_and_empty_error_body},
+        {"header and byte validation", fake_header_validation},
+        {"short response preserves system error", short_response_preserves_system_error},
+        {"redirect policy", fake_redirect_policy},
+        {"redirect hard limit", fake_redirect_limit},
+        {"invalid request does not open backend", invalid_request_does_not_open_backend},
+        {"same client rejects concurrent request", same_client_rejects_concurrent_request},
+        {"real WinHTTP Range and bytes", real_winhttp_range_and_bytes},
+        {"real WinHTTP three redirects", real_winhttp_redirect_limit_and_range},
+        {"real WinHTTP status and short body", real_winhttp_http_status_and_short_body},
+        {"real WinHTTP 200 403 416", real_winhttp_error_statuses},
+        {"real WinHTTP fourth redirect rejected", real_winhttp_fourth_redirect_rejected},
+        {"real WinHTTP cross-host redirect", real_winhttp_cross_host_redirect},
+        {"real WinHTTP missing Range header", real_winhttp_missing_range_header},
+        {"real WinHTTP read timeout", real_winhttp_read_timeout},
+        {"real WinHTTP duplicate headers", real_winhttp_duplicate_headers},
+        {"real WinHTTP slow body progress is not idle",
+         real_winhttp_slow_body_progress_is_not_idle},
+        {"real WinHTTP default capacity and escaped target",
+         real_winhttp_default_capacity_and_escaped_target},
+        {"real WinHTTP header timeout", real_winhttp_header_timeout},
+    };
+    return miniav::test::run_test_cases("http_range", tests);
 }

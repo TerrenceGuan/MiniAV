@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Media/Http/IHttpTransport.h"
+#include "Media/Http/HttpUrl.h"
 
 #include <atomic>
 #include <chrono>
@@ -14,10 +14,11 @@
 
 struct HttpTimeouts {
     std::chrono::milliseconds connect{3000};
+    // Bounds complete response headers after REQUEST_SENT, then each body
+    // data-availability/read wait. It is not a whole-transaction deadline.
     std::chrono::milliseconds read{5000};
-
-    // Zero disables the whole-transaction deadline. A positive value covers
-    // every redirect, connect, send and receive in the transaction.
+    // A hard transaction deadline is not available until the cancellable
+    // request lifecycle is implemented in stage 03. Nonzero is rejected.
     std::chrono::milliseconds total{0};
 };
 
@@ -26,7 +27,8 @@ struct HttpRangeRequest {
     std::uint64_t first_byte = 0;
     std::uint64_t last_byte = 0;
     HttpTimeouts timeouts;
-    std::size_t max_redirects = 3; // Callers may lower, but never raise, the limit of three.
+    std::size_t max_redirects = 3;
+    std::size_t max_body_bytes = 512U * 1024U;
 };
 
 enum class HttpRangeError {
@@ -38,12 +40,12 @@ enum class HttpRangeError {
     TransportError,
     ConnectTimeout,
     ReadTimeout,
-    TotalTimeout,
     MalformedResponse,
     HeaderTooLarge,
     MissingRequiredHeader,
     ConflictingHeader,
     UnsupportedTransferEncoding,
+    UnsupportedContentEncoding,
     RangeNotSupported,
     RangeNotSatisfiable,
     Forbidden,
@@ -73,12 +75,49 @@ struct HttpRangeResult {
     HttpRangeResponse response;
 };
 
-using HttpTransportFactory = std::function<std::unique_ptr<IHttpTransport>()>;
+struct HttpHeaderField {
+    std::string name;
+    std::string value;
+};
+
+enum class HttpBackendError {
+    None,
+    ConnectTimeout,
+    ReadTimeout,
+    TransportError,
+    MalformedResponse,
+    HeaderTooLarge
+};
+
+struct HttpBackendOpenResult {
+    HttpBackendError error = HttpBackendError::TransportError;
+    std::error_code system_error;
+    int http_status = 0;
+    std::vector<HttpHeaderField> headers;
+};
+
+struct HttpBackendReadResult {
+    HttpBackendError error = HttpBackendError::TransportError;
+    std::error_code system_error;
+    std::size_t bytes_read = 0;
+    bool eof = false;
+};
+
+// One backend instance owns exactly one request and its platform handles.
+class IHttpRangeBackend {
+  public:
+    virtual ~IHttpRangeBackend() = default;
+    virtual HttpBackendOpenResult open(const HttpUrl& url, std::uint64_t first, std::uint64_t last,
+                                       const HttpTimeouts& timeouts) = 0;
+    virtual HttpBackendReadResult read_some(std::uint8_t* destination, std::size_t capacity) = 0;
+};
+
+using HttpBackendFactory = std::function<std::unique_ptr<IHttpRangeBackend>()>;
 
 class HttpRangeClient {
   public:
     HttpRangeClient();
-    explicit HttpRangeClient(HttpTransportFactory transport_factory);
+    explicit HttpRangeClient(HttpBackendFactory backend_factory);
 
     HttpRangeClient(const HttpRangeClient&) = delete;
     HttpRangeClient& operator=(const HttpRangeClient&) = delete;
@@ -88,7 +127,7 @@ class HttpRangeClient {
     HttpRangeResult get(const HttpRangeRequest& request);
 
   private:
-    HttpTransportFactory transport_factory_;
+    HttpBackendFactory backend_factory_;
     std::atomic_flag in_use_ = ATOMIC_FLAG_INIT;
 };
 

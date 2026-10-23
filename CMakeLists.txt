@@ -164,9 +164,8 @@ set(
     src/Ffmpeg/FfmpegError.cpp
     src/Media/DataSource/FileDataSource.cpp
     src/Media/Http/HttpRangeClient.cpp
-    src/Media/Http/HttpResponseParser.cpp
     src/Media/Http/HttpUrl.cpp
-    src/Media/Http/WinsockTcpTransport.cpp
+    src/Media/Http/WinHttpRangeBackend.cpp
     src/Media/MediaReader.cpp
     src/Media/MediaUtils.cpp
     src/Pipeline/MediaPipeline.cpp
@@ -205,7 +204,7 @@ target_link_libraries(
 
 target_link_directories(miniav_core PUBLIC ${SDL2_LIBRARY_DIRS})
 target_link_libraries(miniav_core PUBLIC SDL2)
-target_link_libraries(miniav_core PRIVATE ws2_32)
+target_link_libraries(miniav_core PRIVATE winhttp)
 
 miniav_enable_warnings(miniav_core)
 
@@ -349,18 +348,6 @@ if(BUILD_TESTING)
     target_link_libraries(http_range_test PRIVATE miniav_core ws2_32)
     miniav_enable_warnings(http_range_test)
     miniav_register_test(http_range http_range_test unit 20)
-
-    # MinGW import-slot substitutions isolate DNS timeout paths without a
-    # network dependency. http_range_test separately exercises real resolution.
-    if(MINGW)
-        miniav_add_test(
-            winsock_dns_deadline
-            winsock_dns_deadline_test
-            src/Tests/WinsockDnsDeadlineTest.cpp
-            unit
-            10
-        )
-    endif()
 
     miniav_add_test(
         player_state
