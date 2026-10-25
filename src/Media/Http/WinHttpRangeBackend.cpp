@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,7 @@
 
 namespace {
 
+// 转换为宽字符文本。
 std::wstring utf8_to_wide(const std::string& text) {
     if (text.empty() || text.size() > static_cast<std::size_t>(INT_MAX))
         return {};
@@ -29,6 +31,7 @@ std::wstring utf8_to_wide(const std::string& text) {
     return result;
 }
 
+// 转换为字节文本。
 std::string wide_to_utf8(const std::wstring& text) {
     if (text.empty() || text.size() > static_cast<std::size_t>(INT_MAX))
         return {};
@@ -46,6 +49,7 @@ std::string wide_to_utf8(const std::wstring& text) {
     return result;
 }
 
+// 映射系统错误。
 HttpBackendError map_error(DWORD error, HttpBackendError timeout_kind) {
     if (error == ERROR_WINHTTP_TIMEOUT || error == WAIT_TIMEOUT)
         return timeout_kind;
@@ -58,17 +62,18 @@ HttpBackendError map_error(DWORD error, HttpBackendError timeout_kind) {
     return HttpBackendError::TransportError;
 }
 
+// 异步回调的共享状态。
 struct CallbackState {
-    HANDLE completed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    std::mutex mutex;
-    DWORD status = 0;
-    DWORD error = 0;
-    DWORD bytes = 0;
-    bool request_sent = false;
-    std::chrono::steady_clock::time_point sent_at;
-    std::chrono::steady_clock::time_point started_at;
-    std::chrono::steady_clock::time_point completed_at;
+    HANDLE completed = CreateEventW(nullptr, TRUE, FALSE, nullptr); // 操作完成事件。
+    HANDLE closed = CreateEventW(nullptr, TRUE, FALSE, nullptr); // 句柄关闭事件。
+    std::mutex mutex; // 回调数据锁。
+    DWORD status = 0; // 回调状态。
+    DWORD error = 0; // 系统错误码。
+    DWORD bytes = 0; // 本次字节数。
+    bool request_sent = false; // 请求已发出。
+    std::chrono::steady_clock::time_point sent_at; // 发出时间。
+    std::chrono::steady_clock::time_point started_at; // 等待起点。
+    std::chrono::steady_clock::time_point completed_at; // 回调时间。
 
     ~CallbackState() {
         if (completed)
@@ -78,6 +83,7 @@ struct CallbackState {
     }
 };
 
+// 接收请求状态回调。
 void CALLBACK status_callback(HINTERNET, DWORD_PTR context, DWORD status, void* information,
                               DWORD information_length) {
     auto* state = reinterpret_cast<CallbackState*>(context);
@@ -117,6 +123,7 @@ void CALLBACK status_callback(HINTERNET, DWORD_PTR context, DWORD status, void* 
     SetEvent(state->completed);
 }
 
+// 系统分片请求执行器。
 class WinHttpRangeBackend final : public IHttpRangeBackend {
   public:
     ~WinHttpRangeBackend() override {
@@ -125,12 +132,20 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
             WinHttpCloseHandle(connection_);
         if (session_)
             WinHttpCloseHandle(session_);
+        if (cancel_event_)
+            CloseHandle(cancel_event_);
     }
 
+    // 建立请求并读取响应头。
     HttpBackendOpenResult open(const HttpUrl& url, std::uint64_t first, std::uint64_t last,
                                const HttpTimeouts& timeouts) override {
         HttpBackendOpenResult result;
-        if (session_ || !callback_.completed || !callback_.closed ||
+        std::unique_lock<std::mutex> request_lock(request_mutex_);
+        if (cancelled_.load(std::memory_order_acquire)) {
+            result.error = HttpBackendError::Cancelled;
+            return result;
+        }
+        if (session_ || !callback_.completed || !callback_.closed || !cancel_event_ ||
             timeouts.connect.count() > INT_MAX || timeouts.read.count() > INT_MAX) {
             result.error = HttpBackendError::TransportError;
             return result;
@@ -144,18 +159,11 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         connect_timeout_ = static_cast<DWORD>(timeouts.connect.count());
         read_timeout_ = static_cast<DWORD>(timeouts.read.count());
 
-        // All HTTP I/O is asynchronous internally, while get() stays synchronous.
-        // Explicit waits enforce deadlines even when WinHTTP's own receive timeout
-        // does not interrupt a stalled response body promptly.
+        // 底层异步执行；调用方同步等待，超时由事件等待控制。
         session_ = WinHttpOpen(L"MiniAV/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                                WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
         if (!session_)
             return failed(result, HttpBackendError::TransportError);
-        if (!WinHttpSetTimeouts(session_, static_cast<int>(connect_timeout_),
-                                static_cast<int>(connect_timeout_), static_cast<int>(read_timeout_),
-                                static_cast<int>(read_timeout_))) {
-            return failed(result, HttpBackendError::TransportError);
-        }
         connection_ = WinHttpConnect(session_, host.c_str(), url.port(), 0);
         if (!connection_)
             return failed(result, HttpBackendError::ConnectTimeout);
@@ -163,6 +171,13 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
         if (!request_)
             return failed(result, HttpBackendError::TransportError);
+
+        // 超时绑定本请求。
+        if (!WinHttpSetTimeouts(request_, static_cast<int>(connect_timeout_),
+                                static_cast<int>(connect_timeout_), static_cast<int>(read_timeout_),
+                                static_cast<int>(read_timeout_))) {
+            return failed(result, HttpBackendError::TransportError);
+        }
 
         const DWORD flags =
             WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
@@ -202,26 +217,42 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
             return failed(result, HttpBackendError::TransportError);
         }
 
+        if (cancelled_.load(std::memory_order_acquire)) {
+            result.error = HttpBackendError::Cancelled;
+            return result;
+        }
         prepare_wait();
         if (!WinHttpSendRequest(request_, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA,
                                 0, 0, context) &&
             GetLastError() != ERROR_IO_PENDING) {
             return failed(result, HttpBackendError::ConnectTimeout);
         }
+        request_lock.unlock();
         if (!wait_for(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, connect_timeout_,
                       HttpBackendError::ConnectTimeout, result.error, result.system_error)) {
             return result;
         }
 
         prepare_wait();
+        request_lock.lock();
+        if (cancelled_.load(std::memory_order_acquire) || !request_) {
+            result.error = HttpBackendError::Cancelled;
+            return result;
+        }
         if (!WinHttpReceiveResponse(request_, nullptr) && GetLastError() != ERROR_IO_PENDING) {
             return failed(result, HttpBackendError::ReadTimeout);
         }
+        request_lock.unlock();
         if (!wait_for(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, read_timeout_,
                       HttpBackendError::ReadTimeout, result.error, result.system_error)) {
             return result;
         }
 
+        request_lock.lock();
+        if (cancelled_.load(std::memory_order_acquire) || !request_) {
+            result.error = HttpBackendError::Cancelled;
+            return result;
+        }
         DWORD status = 0;
         DWORD status_size = sizeof(status);
         if (!WinHttpQueryHeaders(request_, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -240,14 +271,22 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         return result;
     }
 
+    // 读取部分正文。
     HttpBackendReadResult read_some(std::uint8_t* destination, std::size_t capacity) override {
         HttpBackendReadResult result;
-        if (!request_ || !destination || capacity == 0 || capacity > read_buffer_.size())
+        if (!destination || capacity == 0 || capacity > read_buffer_.size())
             return result;
 
         prepare_wait();
-        if (!WinHttpQueryDataAvailable(request_, nullptr) && GetLastError() != ERROR_IO_PENDING) {
-            return read_failed(result, GetLastError());
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            if (cancelled_.load(std::memory_order_acquire) || !request_) {
+                result.error = HttpBackendError::Cancelled;
+                return result;
+            }
+            if (!WinHttpQueryDataAvailable(request_, nullptr) && GetLastError() != ERROR_IO_PENDING) {
+                return read_failed(result, GetLastError());
+            }
         }
         if (!wait_for(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, read_timeout_,
                       HttpBackendError::ReadTimeout, result.error, result.system_error)) {
@@ -269,11 +308,18 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         }
 
         prepare_wait();
-        if (!WinHttpReadData(request_, read_buffer_.data(),
-                             static_cast<DWORD>(std::min<std::size_t>(capacity, available)),
-                             nullptr) &&
-            GetLastError() != ERROR_IO_PENDING) {
-            return read_failed(result, GetLastError());
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            if (cancelled_.load(std::memory_order_acquire) || !request_) {
+                result.error = HttpBackendError::Cancelled;
+                return result;
+            }
+            if (!WinHttpReadData(request_, read_buffer_.data(),
+                                 static_cast<DWORD>(std::min<std::size_t>(capacity, available)),
+                                 nullptr) &&
+                GetLastError() != ERROR_IO_PENDING) {
+                return read_failed(result, GetLastError());
+            }
         }
         if (!wait_for(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, read_timeout_,
                       HttpBackendError::ReadTimeout, result.error, result.system_error)) {
@@ -297,7 +343,16 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         return result;
     }
 
+    // 唤醒等待并关闭请求。
+    void cancel() noexcept override {
+        cancelled_.store(true, std::memory_order_release);
+        if (cancel_event_)
+            SetEvent(cancel_event_);
+        close_request();
+    }
+
   private:
+    // 重置等待状态。
     void prepare_wait() {
         std::lock_guard<std::mutex> lock(callback_.mutex);
         callback_.status = 0;
@@ -307,17 +362,21 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         ResetEvent(callback_.completed);
     }
 
+    // 等待指定回调或超时。
     bool wait_for(DWORD expected_status, DWORD timeout, HttpBackendError timeout_kind,
                   HttpBackendError& result_error, std::error_code& system_error) {
         std::chrono::steady_clock::time_point deadline;
         while (true) {
+            if (cancelled_.load(std::memory_order_acquire)) {
+                result_error = HttpBackendError::Cancelled;
+                close_request();
+                return false;
+            }
             bool expired = false;
             {
                 std::lock_guard<std::mutex> lock(callback_.mutex);
                 deadline = callback_.started_at + std::chrono::milliseconds(timeout);
-                // WinHTTP may delay SENDREQUEST_COMPLETE until response headers
-                // arrive. Once REQUEST_SENT fires, waiting belongs to the read
-                // phase, and ReceiveResponse must keep that same deadline.
+                // 请求发出后按响应头期限等待，不重置读取期限。
                 if (callback_.request_sent &&
                     (expected_status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE ||
                      expected_status == WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)) {
@@ -346,9 +405,15 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
                 return false;
             }
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-            const DWORD waited =
-                WaitForSingleObject(callback_.completed, static_cast<DWORD>(remaining.count()));
-            if (waited != WAIT_OBJECT_0 && waited != WAIT_TIMEOUT) {
+            const HANDLE events[] = {cancel_event_, callback_.completed};
+            const DWORD waited = WaitForMultipleObjects(2, events, FALSE,
+                                                        static_cast<DWORD>(remaining.count()));
+            if (waited == WAIT_OBJECT_0) {
+                result_error = HttpBackendError::Cancelled;
+                close_request();
+                return false;
+            }
+            if (waited != WAIT_OBJECT_0 + 1 && waited != WAIT_TIMEOUT) {
                 const DWORD error = GetLastError();
                 result_error = HttpBackendError::TransportError;
                 system_error = {static_cast<int>(error), std::system_category()};
@@ -358,19 +423,26 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         }
     }
 
+    // 关闭请求并等待末次回调。
     void close_request() {
-        if (!request_)
-            return;
-        HINTERNET closing = request_;
-        request_ = nullptr;
-        WinHttpCloseHandle(closing);
-        // HANDLE_CLOSING is the final callback for this request. It keeps
-        // callback state and the read buffer alive through cancellation.
-        if (callback_registered_ && context_set_) {
+        bool wait_for_close = false;
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            if (request_) {
+                HINTERNET closing = request_;
+                request_ = nullptr;
+                request_closing_ = callback_registered_ && context_set_;
+                WinHttpCloseHandle(closing);
+            }
+            wait_for_close = request_closing_;
+        }
+        // 等待最后的句柄关闭回调，再释放回调状态和读缓冲。
+        if (wait_for_close) {
             WaitForSingleObject(callback_.closed, INFINITE);
         }
     }
 
+    // 构造请求失败结果。
     HttpBackendOpenResult failed(HttpBackendOpenResult result,
                                  HttpBackendError timeout_kind) const {
         const DWORD error = GetLastError();
@@ -379,6 +451,7 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         return result;
     }
 
+    // 构造读取失败结果。
     HttpBackendReadResult read_failed(HttpBackendReadResult result, DWORD error) const {
         result.system_error = {static_cast<int>(error), std::system_category()};
         if (error == ERROR_WINHTTP_CONNECTION_ERROR) {
@@ -390,6 +463,7 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         return result;
     }
 
+    // 逐项读取同名响应头。
     bool query_header_values(const wchar_t* name, std::vector<HttpHeaderField>& output) const {
         DWORD index = 0;
         while (true) {
@@ -418,18 +492,22 @@ class WinHttpRangeBackend final : public IHttpRangeBackend {
         }
     }
 
-    CallbackState callback_;
-    HINTERNET session_ = nullptr;
-    HINTERNET connection_ = nullptr;
-    HINTERNET request_ = nullptr;
-    bool callback_registered_ = false;
-    bool context_set_ = false;
-    DWORD connect_timeout_ = 0;
-    DWORD read_timeout_ = 0;
-    std::array<std::uint8_t, 16U * 1024U> read_buffer_{};
+    CallbackState callback_; // 回调状态。
+    std::mutex request_mutex_; // 请求句柄锁。
+    std::atomic<bool> cancelled_{false}; // 取消标志。
+    HANDLE cancel_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr); // 取消事件。
+    HINTERNET session_ = nullptr; // 会话句柄。
+    HINTERNET connection_ = nullptr; // 连接句柄。
+    HINTERNET request_ = nullptr; // 请求句柄。
+    bool callback_registered_ = false; // 已注册回调。
+    bool context_set_ = false; // 已绑定回调状态。
+    bool request_closing_ = false; // 等待末次回调。
+    DWORD connect_timeout_ = 0; // 连接超时。
+    DWORD read_timeout_ = 0; // 读取超时。
+    std::array<std::uint8_t, 16U * 1024U> read_buffer_{}; // 临时读缓冲。
 };
 
-} // namespace
+} // 匿名命名空间
 
 std::unique_ptr<IHttpRangeBackend> make_winhttp_range_backend() {
     return std::make_unique<WinHttpRangeBackend>();

@@ -13,21 +13,11 @@
 
 namespace {
 
-constexpr std::size_t redirect_hard_limit = 3;
-constexpr std::size_t body_hard_limit = 8U * 1024U * 1024U;
-constexpr std::size_t read_chunk_size = 16U * 1024U;
+constexpr std::size_t redirect_hard_limit = 3; // 最多跳转次数。
+constexpr std::size_t body_hard_limit = 8U * 1024U * 1024U; // 正文绝对上限。
+constexpr std::size_t read_chunk_size = 16U * 1024U; // 单次读取大小。
 
-class AtomicFlagGuard {
-  public:
-    explicit AtomicFlagGuard(std::atomic_flag& flag) : flag_(flag) {}
-    ~AtomicFlagGuard() {
-        flag_.clear(std::memory_order_release);
-    }
-
-  private:
-    std::atomic_flag& flag_;
-};
-
+// 构造失败结果。
 HttpRangeResult failure(HttpRangeError error, int status = 0, std::error_code system_error = {}) {
     HttpRangeResult result;
     result.error = error;
@@ -36,10 +26,13 @@ HttpRangeResult failure(HttpRangeError error, int status = 0, std::error_code sy
     return result;
 }
 
+// 映射执行器错误。
 HttpRangeError map_backend_error(HttpBackendError error) {
     switch (error) {
     case HttpBackendError::None:
         return HttpRangeError::None;
+    case HttpBackendError::Cancelled:
+        return HttpRangeError::Cancelled;
     case HttpBackendError::ConnectTimeout:
         return HttpRangeError::ConnectTimeout;
     case HttpBackendError::ReadTimeout:
@@ -54,11 +47,13 @@ HttpRangeError map_backend_error(HttpBackendError error) {
     return HttpRangeError::TransportError;
 }
 
+// 映射地址错误。
 HttpRangeError map_url_error(HttpUrlError error) {
     return error == HttpUrlError::UnsupportedScheme ? HttpRangeError::UnsupportedScheme
                                                     : HttpRangeError::InvalidUrl;
 }
 
+// 比较不区分大小写的文本。
 bool equal_ascii_ignore_case(std::string_view lhs, std::string_view rhs) {
     if (lhs.size() != rhs.size())
         return false;
@@ -72,6 +67,7 @@ bool equal_ascii_ignore_case(std::string_view lhs, std::string_view rhs) {
     return true;
 }
 
+// 去除首尾空白。
 std::string_view trim_ows(std::string_view text) {
     while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
         text.remove_prefix(1);
@@ -82,12 +78,15 @@ std::string_view trim_ows(std::string_view text) {
     return text;
 }
 
+// 响应头查找状态。
 enum class LookupStatus { Missing, Found, Conflict };
+// 响应头查找结果。
 struct HeaderLookup {
     LookupStatus status = LookupStatus::Missing;
     std::string value;
 };
 
+// 查找并核对重复响应头。
 HeaderLookup lookup_header(const std::vector<HttpHeaderField>& headers, std::string_view name) {
     HeaderLookup found;
     for (const auto& header : headers) {
@@ -104,6 +103,7 @@ HeaderLookup lookup_header(const std::vector<HttpHeaderField>& headers, std::str
     return found;
 }
 
+// 解析无符号整数。
 bool parse_unsigned(std::string_view text, std::uint64_t& result) {
     if (text.empty())
         return false;
@@ -120,12 +120,14 @@ bool parse_unsigned(std::string_view text, std::uint64_t& result) {
     return true;
 }
 
+// 资源字节范围。
 struct ContentRange {
     std::uint64_t first = 0;
     std::uint64_t last = 0;
     std::uint64_t total = 0;
 };
 
+// 解析响应字节范围。
 bool parse_content_range(std::string_view text, ContentRange& result) {
     text = trim_ows(text);
     if (text.size() < 7 || !equal_ascii_ignore_case(text.substr(0, 6), "bytes "))
@@ -148,11 +150,12 @@ bool parse_content_range(std::string_view text, ContentRange& result) {
     return true;
 }
 
+// 判断是否为支持的跳转状态。
 bool is_redirect(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
-} // namespace
+} // 匿名命名空间
 
 HttpRangeClient::HttpRangeClient() : HttpRangeClient(make_winhttp_range_backend) {}
 
@@ -160,10 +163,65 @@ HttpRangeClient::HttpRangeClient(HttpBackendFactory backend_factory)
     : backend_factory_(std::move(backend_factory)) {}
 
 HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
-    if (in_use_.test_and_set(std::memory_order_acquire)) {
-        return failure(HttpRangeError::ConcurrentRequestNotAllowed);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (cancelled_)
+            return failure(HttpRangeError::Cancelled);
+        if (in_use_)
+            return failure(HttpRangeError::ConcurrentRequestNotAllowed);
+        in_use_ = true;
     }
-    AtomicFlagGuard guard(in_use_);
+
+    HttpRangeResult result;
+    try {
+        result = get_impl(request);
+    } catch (const std::bad_alloc&) {
+        result = failure(HttpRangeError::ResponseBodyTooLarge);
+    } catch (...) {
+        result = failure(HttpRangeError::TransportError);
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        // 所有结果共用发布点，异常路径也服从取消裁决。
+        if (cancelled_)
+            result = failure(HttpRangeError::Cancelled);
+        active_backend_.reset();
+        in_use_ = false;
+    }
+    finished_.notify_all();
+    return result;
+}
+
+void HttpRangeClient::cancel() noexcept {
+    std::shared_ptr<IHttpRangeBackend> backend;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        cancelled_ = true;
+        if (!cancel_dispatched_) {
+            cancel_dispatched_ = true;
+            backend = active_backend_.lock();
+            cancel_running_ = static_cast<bool>(backend);
+        }
+    }
+    if (backend) {
+        backend->cancel();
+        backend.reset();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            cancel_running_ = false;
+        }
+        finished_.notify_all();
+    }
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    finished_.wait(lock, [this] { return !in_use_ && !cancel_running_; });
+}
+
+bool HttpRangeClient::cancelled() const noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return cancelled_;
+}
+
+HttpRangeResult HttpRangeClient::get_impl(const HttpRangeRequest& request) {
     if (!backend_factory_ || request.first_byte > request.last_byte ||
         request.max_body_bytes == 0 || request.max_body_bytes > body_hard_limit ||
         request.timeouts.connect.count() <= 0 || request.timeouts.read.count() <= 0 ||
@@ -176,27 +234,39 @@ HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
     if (difference >= request.max_body_bytes) {
         return failure(HttpRangeError::ResponseBodyTooLarge);
     }
-    const std::uint64_t requested_size = difference + 1;
+    const std::uint64_t requested_size = difference + 1;    //请求总字节数
 
+    //初始化环境
+    //把字符串 URL 拆成「主机名 + 端口 + 路径」的结构化对象，解析失败直接返回对应错误。
     HttpUrl url;
-    const auto url_error = HttpUrl::parse(request.url, url);
+    const auto url_error = HttpUrl::parse(request.url, url);//引用传参
     if (url_error != HttpUrlError::None)
         return failure(map_url_error(url_error));
-
-    std::unordered_set<std::string> visited;
+    //重定向防护
+    std::unordered_set<std::string> visited;//检测重定向死循环
     visited.insert(url.canonical());
     std::size_t redirects = 0;
 
     while (true) {
-        auto backend = backend_factory_();
+        if (cancelled())
+            return failure(HttpRangeError::Cancelled);
+        std::shared_ptr<IHttpRangeBackend> backend(backend_factory_());
         if (!backend)
             return failure(HttpRangeError::TransportError);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            active_backend_ = backend;
+            if (cancelled_)
+                return failure(HttpRangeError::Cancelled);
+        }
+
         const auto opened =
             backend->open(url, request.first_byte, request.last_byte, request.timeouts);
         if (opened.error != HttpBackendError::None) {
             return failure(map_backend_error(opened.error), opened.http_status,
                            opened.system_error);
         }
+        //重定向处理
         const int status = opened.http_status;
         if (is_redirect(status)) {
             const auto location = lookup_header(opened.headers, "Location");
@@ -206,14 +276,17 @@ HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
             if (location.status == LookupStatus::Missing || location.value.empty()) {
                 return failure(HttpRangeError::RedirectError, status);
             }
+
             if (redirects >= std::min(request.max_redirects, redirect_hard_limit)) {
                 return failure(HttpRangeError::RedirectLimitExceeded, status);
             }
+
             HttpUrl next;
             const auto redirect_error = HttpUrl::resolve(url, location.value, next);
             if (redirect_error != HttpUrlError::None) {
                 return failure(map_url_error(redirect_error), status);
             }
+
             if (!visited.insert(next.canonical()).second) {
                 return failure(HttpRangeError::RedirectLoop, status);
             }
@@ -221,7 +294,7 @@ HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
             ++redirects;
             continue;
         }
-
+        //最终状态码校验
         switch (status) {
         case 200:
             return failure(HttpRangeError::RangeNotSupported, status);
@@ -236,7 +309,7 @@ HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
         default:
             return failure(HttpRangeError::UnexpectedHttpStatus, status);
         }
-
+        //响应头合法性多层校验
         const auto transfer = lookup_header(opened.headers, "Transfer-Encoding");
         if (transfer.status == LookupStatus::Conflict) {
             return failure(HttpRangeError::ConflictingHeader, status);
@@ -278,7 +351,7 @@ HttpRangeResult HttpRangeClient::get(const HttpRangeRequest& request) {
         if (length > requested_size || length > request.max_body_bytes) {
             return failure(HttpRangeError::ResponseBodyTooLarge, status);
         }
-
+        //循环接收响应体
         std::vector<std::uint8_t> body;
         try {
             body.resize(static_cast<std::size_t>(length));
@@ -318,6 +391,8 @@ const char* http_range_error_name(HttpRangeError error) noexcept {
     switch (error) {
     case HttpRangeError::None:
         return "none";
+    case HttpRangeError::Cancelled:
+        return "cancelled";
     case HttpRangeError::InvalidRequest:
         return "invalid request";
     case HttpRangeError::InvalidUrl:

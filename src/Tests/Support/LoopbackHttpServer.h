@@ -13,10 +13,12 @@ namespace miniav::test {
 struct LoopbackHttpChunk {
     std::string bytes;
     std::chrono::milliseconds delay_before{0};
+    std::function<void()> before_send{}; // 测试门控。
 };
 
 struct LoopbackHttpReply {
     std::vector<LoopbackHttpChunk> chunks;
+    std::function<void()> after_send{}; // 响应结束通知。
 };
 
 using LoopbackHttpHandler = std::function<LoopbackHttpReply(const std::string&, std::size_t)>;
@@ -38,4 +40,4 @@ class LoopbackHttpServer {
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace miniav::test
+} // 测试命名空间

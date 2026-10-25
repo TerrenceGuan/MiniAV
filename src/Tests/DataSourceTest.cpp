@@ -363,7 +363,7 @@ bool test_cancel_and_destructor_release_file()
            DataSourceOperationStatus::Cancelled;
 }
 
-} // namespace
+} // 匿名命名空间
 
 int main()
 {

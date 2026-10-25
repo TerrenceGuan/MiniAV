@@ -349,6 +349,15 @@ if(BUILD_TESTING)
     miniav_enable_warnings(http_range_test)
     miniav_register_test(http_range http_range_test unit 20)
 
+    add_executable(
+        http_cancellation_test
+        src/Tests/HttpCancellationTest.cpp
+        src/Tests/Support/LoopbackHttpServer.cpp
+    )
+    target_link_libraries(http_cancellation_test PRIVATE miniav_core ws2_32 iphlpapi psapi)
+    miniav_enable_warnings(http_cancellation_test)
+    miniav_register_test(http_cancellation http_cancellation_test unit 300)
+
     miniav_add_test(
         player_state
         player_state_test

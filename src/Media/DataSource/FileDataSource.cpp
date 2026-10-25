@@ -8,8 +8,9 @@
 namespace
 {
 
-constexpr std::size_t read_chunk_bytes = 64U * 1024U;
+constexpr std::size_t read_chunk_bytes = 64U * 1024U; // 单次读取大小。
 
+// 构造操作错误。
 DataSourceOperationResult operation_error(std::errc value)
 {
     return {
@@ -17,16 +18,19 @@ DataSourceOperationResult operation_error(std::errc value)
         std::make_error_code(value)};
 }
 
+// 构造取消结果。
 DataSourceOperationResult operation_cancelled()
 {
     return {DataSourceOperationStatus::Cancelled, {}};
 }
 
+// 构造读取取消结果。
 DataSourceReadResult read_cancelled()
 {
     return {DataSourceReadStatus::Cancelled, 0, {}};
 }
 
+// 构造读取错误。
 DataSourceReadResult read_error(std::errc value)
 {
     return {
@@ -35,6 +39,7 @@ DataSourceReadResult read_error(std::errc value)
         std::make_error_code(value)};
 }
 
+// 计算定位目标。
 bool calculate_target(
     std::uint64_t base,
     std::int64_t offset,
@@ -61,7 +66,7 @@ bool calculate_target(
     return true;
 }
 
-} // namespace
+} // 匿名命名空间
 
 FileDataSource::~FileDataSource()
 {
@@ -105,8 +110,7 @@ DataSourceOperationResult FileDataSource::open(const std::string& locator)
             return operation_error(std::errc::io_error);
         }
 
-        const std::streamoff end_offset =
-            static_cast<std::streamoff>(end_position);
+        const std::streamoff end_offset = static_cast<std::streamoff>(end_position);
         if(end_offset < 0)
         {
             close_locked();
@@ -158,7 +162,7 @@ DataSourceReadResult FileDataSource::read(
     {
         return read_error(std::errc::bad_file_descriptor);
     }
-    //零长度读
+    // 零长度读取。
     if(capacity == 0)
     {
         return {DataSourceReadStatus::Data, 0, {}};
@@ -181,8 +185,8 @@ DataSourceReadResult FileDataSource::read(
 
     const auto max_stream_size = static_cast<std::uint64_t>(
         std::numeric_limits<std::streamsize>::max());
-    const std::uint64_t remaining = size_bytes_ - position_bytes_;  //剩余字节量
-    const std::uint64_t requested = std::min<std::uint64_t>(        //真正读取的字节两
+    const std::uint64_t remaining = size_bytes_ - position_bytes_;  // 剩余字节数。
+    const std::uint64_t requested = std::min<std::uint64_t>(        // 本次读取字节数。
         std::min<std::uint64_t>(capacity, max_stream_size),
         remaining);
 
@@ -283,8 +287,7 @@ DataSourceOperationResult FileDataSource::seek(
         return operation_error(std::errc::result_out_of_range);
     }
 
-    if(target > static_cast<std::uint64_t>(
-            std::numeric_limits<std::streamoff>::max()))
+    if(target > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
     {
         return operation_error(std::errc::result_out_of_range);
     }
@@ -323,10 +326,7 @@ DataSourceSizeResult FileDataSource::size()
 
 void FileDataSource::cancel() noexcept
 {
-    // A standard C++ file stream has no portable hard-cancel operation. The
-    // flag interrupts multi-chunk reads at their next 64 KiB boundary; taking
-    // the mutex then waits for any single synchronous file operation to end
-    // before the stream is closed safely.
+    // 取消标志在下一读取分块生效；关闭文件须等待当前文件操作结束。
     cancelled_.store(true, std::memory_order_release);
 
     std::lock_guard<std::mutex> lock(mutex_);

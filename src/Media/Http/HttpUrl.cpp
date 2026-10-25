@@ -7,6 +7,7 @@
 
 namespace {
 
+// 转换单个字母大小写。
 char ascii_lower(char value) {
     if (value >= 'A' && value <= 'Z') {
         return static_cast<char>(value - 'A' + 'a');
@@ -14,11 +15,13 @@ char ascii_lower(char value) {
     return value;
 }
 
+// 转换整段文本大小写。
 std::string lowercase(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), ascii_lower);
     return value;
 }
 
+// 检查地址非法字符。
 bool contains_invalid_url_byte(std::string_view text) {
     for (const unsigned char value : text) {
         if (value <= 0x20U || value == 0x7fU || value == '\\') {
@@ -28,11 +31,13 @@ bool contains_invalid_url_byte(std::string_view text) {
     return false;
 }
 
+// 检查十六进制字符。
 bool is_hex_digit(char value) {
     return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f') ||
            (value >= 'A' && value <= 'F');
 }
 
+// 校验四段数字地址。
 bool valid_ipv4(std::string_view text) {
     std::size_t cursor = 0;
     for (int index = 0; index < 4; ++index) {
@@ -57,6 +62,7 @@ bool valid_ipv4(std::string_view text) {
     return true;
 }
 
+// 统计冒号分组。
 bool count_ipv6_groups(std::string_view text, bool allow_ipv4, unsigned& groups) {
     if (text.empty()) {
         return true;
@@ -89,6 +95,7 @@ bool count_ipv6_groups(std::string_view text, bool allow_ipv4, unsigned& groups)
     return true;
 }
 
+// 校验冒号地址。
 bool valid_ipv6(std::string_view host) {
     unsigned groups = 0;
     const auto compression = host.find("::");
@@ -102,6 +109,7 @@ bool valid_ipv6(std::string_view host) {
            count_ipv6_groups(host.substr(compression + 2), true, groups) && groups < 8;
 }
 
+// 校验主机名。
 bool valid_host(std::string_view host, bool ipv6_literal) {
     if (host.empty()) {
         return false;
@@ -121,6 +129,7 @@ bool valid_host(std::string_view host, bool ipv6_literal) {
     return true;
 }
 
+// 解析端口号。
 bool parse_port(std::string_view text, std::uint16_t& port) {
     if (text.empty()) {
         return false;
@@ -144,9 +153,9 @@ bool parse_port(std::string_view text, std::uint16_t& port) {
     return true;
 }
 
+// 规范化路径。
 std::string normalize_path(std::string_view path) {
-    // RFC 3986 section 5.2.4: remove dot segments, preserving empty
-    // segments and the directory slash introduced by a final "/." or "/..".
+    // 移除点路径段，保留空路径段和末尾目录斜杠。
     std::string input(path);
     std::string result;
     auto remove_last_segment = [&result]() {
@@ -175,6 +184,7 @@ std::string normalize_path(std::string_view path) {
     return result;
 }
 
+// 生成请求目标。
 bool build_target(std::string_view path_and_query, std::string& target) {
     if (path_and_query.empty()) {
         target = "/";
@@ -211,6 +221,7 @@ bool build_target(std::string_view path_and_query, std::string& target) {
     return true;
 }
 
+// 校验协议名称。
 bool valid_scheme(std::string_view scheme) {
     if (scheme.empty() || !((scheme.front() >= 'A' && scheme.front() <= 'Z') ||
                             (scheme.front() >= 'a' && scheme.front() <= 'z'))) {
@@ -226,23 +237,22 @@ bool valid_scheme(std::string_view scheme) {
     return true;
 }
 
-} // namespace
+} // 匿名命名空间
 
 HttpUrlError HttpUrl::parse(const std::string& text, HttpUrl& result) {
     if (text.empty() || contains_invalid_url_byte(text) || text.find('#') != std::string::npos) {
         return HttpUrlError::InvalidUrl;
     }
-
+    //提取并校验协议
     const std::size_t scheme_end = text.find("://");
     if (scheme_end == std::string::npos || !valid_scheme(text.substr(0, scheme_end))) {
         return HttpUrlError::InvalidUrl;
     }
-
     const std::string scheme = lowercase(text.substr(0, scheme_end));
     if (scheme != "http") {
         return HttpUrlError::UnsupportedScheme;
     }
-
+    //拆分主机部分（authority）与路径部分
     const std::size_t authority_start = scheme_end + 3;
     const std::size_t authority_end = text.find_first_of("/?", authority_start);
     const std::string authority = text.substr(
@@ -251,9 +261,11 @@ HttpUrlError HttpUrl::parse(const std::string& text, HttpUrl& result) {
     if (authority.empty() || authority.find('@') != std::string::npos) {
         return HttpUrlError::InvalidUrl;
     }
-
+    //解析 authority：提取 host 和 port
     HttpUrl parsed;
     std::string port_text;
+
+    // 冒号地址。
     if (authority.front() == '[') {
         const std::size_t close = authority.find(']');
         if (close == std::string::npos) {
@@ -270,7 +282,9 @@ HttpUrlError HttpUrl::parse(const std::string& text, HttpUrl& result) {
             port_text = remainder.substr(1);
             parsed.explicit_port_ = true;
         }
-    } else {
+    }
+    //其他域名
+    else {
         const std::size_t colon = authority.rfind(':');
         if (colon != std::string::npos) {
             if (authority.find(':') != colon) {
@@ -283,15 +297,16 @@ HttpUrlError HttpUrl::parse(const std::string& text, HttpUrl& result) {
             parsed.host_ = authority;
         }
     }
-
+    //主机名规范化 + 合法性校验
     parsed.host_ = lowercase(parsed.host_);
     if (!valid_host(parsed.host_, parsed.ipv6_literal_)) {
         return HttpUrlError::InvalidUrl;
     }
+    //端口解析
     if (parsed.explicit_port_ && !parse_port(port_text, parsed.port_)) {
         return HttpUrlError::InvalidUrl;
     }
-
+    //解析路径 + 查询串，生成 target
     const std::string path_and_query =
         authority_end == std::string::npos ? std::string{} : text.substr(authority_end);
     if (!build_target(path_and_query, parsed.target_)) {
@@ -307,11 +322,12 @@ HttpUrlError HttpUrl::resolve(const HttpUrl& base, const std::string& location, 
         location.find('#') != std::string::npos) {
         return HttpUrlError::InvalidUrl;
     }
-
+    //分类型处理跳转地址
+    //协议相对路径（`//` 开头）
     if (location.rfind("//", 0) == 0) {
         return parse("http:" + location, result);
     }
-
+    //绝对 URL
     const std::size_t colon = location.find(':');
     const std::size_t slash_or_query = location.find_first_of("/?");
     if (colon != std::string::npos &&
@@ -324,23 +340,23 @@ HttpUrlError HttpUrl::resolve(const HttpUrl& base, const std::string& location, 
         }
         return parse(location, result);
     }
-
+    //同域名相对路径
     HttpUrl resolved = base;
     std::string combined;
-    if (location.front() == '/') {
+    if (location.front() == '/') {//绝对路径
         combined = location;
-    } else if (location.front() == '?') {
+    } else if (location.front() == '?') {//纯查询串
         const std::size_t query = base.target_.find('?');
         combined = base.target_.substr(0, query);
         combined += location;
-    } else {
+    } else {//相对路径
         const std::size_t query = base.target_.find('?');
         const std::string base_path = base.target_.substr(0, query);
         const std::size_t slash = base_path.rfind('/');
         combined = slash == std::string::npos ? "/" : base_path.substr(0, slash + 1);
         combined += location;
     }
-
+    //规范化路径 + 校验
     if (!build_target(combined, resolved.target_)) {
         return HttpUrlError::InvalidUrl;
     }

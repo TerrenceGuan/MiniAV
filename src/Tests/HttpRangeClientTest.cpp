@@ -1,4 +1,5 @@
 #include "Media/Http/HttpRangeClient.h"
+#include "Media/Http/WinHttpRangeBackend.h"
 
 #include "Tests/Support/LoopbackHttpServer.h"
 #include "Tests/Support/TestRunner.h"
@@ -6,11 +7,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -55,6 +58,7 @@ class FakeBackend final : public IHttpRangeBackend {
         offset_ += count;
         return {HttpBackendError::None, {}, count, false};
     }
+    void cancel() noexcept override {}
 
   private:
     std::shared_ptr<FakeExchange> exchange_;
@@ -253,6 +257,7 @@ bool same_client_rejects_concurrent_request() {
             std::memcpy(destination, "done", 4);
             return {HttpBackendError::None, {}, 4, false};
         }
+        void cancel() noexcept override {}
     };
     std::promise<void> entered;
     std::promise<void> release_promise;
@@ -268,6 +273,88 @@ bool same_client_rejects_concurrent_request() {
            first.get().error == HttpRangeError::None;
 }
 
+struct CancelState {
+    std::promise<void> entered;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool cancelled = false;
+    std::atomic<int> cancel_calls{0};
+};
+
+class CancelBackend final : public IHttpRangeBackend {
+  public:
+    CancelBackend(std::shared_ptr<CancelState> state, bool block_in_open)
+        : state_(std::move(state)), block_in_open_(block_in_open) {}
+
+    HttpBackendOpenResult open(const HttpUrl&, std::uint64_t, std::uint64_t,
+                               const HttpTimeouts&) override {
+        if (block_in_open_)
+            wait_for_cancel();
+        return {HttpBackendError::None, {}, 206, range_headers(0, 3, 4, 4)};
+    }
+
+    HttpBackendReadResult read_some(std::uint8_t* destination, std::size_t capacity) override {
+        if (!block_in_open_)
+            wait_for_cancel();
+        if (capacity < 4)
+            return {};
+        std::memcpy(destination, "done", 4);
+        return {HttpBackendError::None, {}, 4, false};
+    }
+
+    void cancel() noexcept override {
+        state_->cancel_calls.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->cancelled = true;
+        }
+        state_->wake.notify_all();
+    }
+
+  private:
+    void wait_for_cancel() {
+        state_->entered.set_value();
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        state_->wake.wait(lock, [this] { return state_->cancelled; });
+    }
+
+    std::shared_ptr<CancelState> state_;
+    bool block_in_open_ = false;
+};
+
+bool fake_cancel_while_open_or_read() {
+    for (const bool block_in_open : {true, false}) {
+        auto state = std::make_shared<CancelState>();
+        HttpRangeClient client([state, block_in_open]() -> std::unique_ptr<IHttpRangeBackend> {
+            return std::make_unique<CancelBackend>(state, block_in_open);
+        });
+        auto entered = state->entered.get_future();
+        auto work = std::async(std::launch::async, [&] { return client.get(request()); });
+        entered.wait();
+        auto first_cancel = std::async(std::launch::async, [&] { client.cancel(); });
+        auto second_cancel = std::async(std::launch::async, [&] { client.cancel(); });
+        first_cancel.get();
+        second_cancel.get();
+        const auto result = work.get();
+        client.cancel();
+        if (result.error != HttpRangeError::Cancelled || !result.response.body.empty() ||
+            state->cancel_calls.load() != 1 ||
+            client.get(request()).error != HttpRangeError::Cancelled)
+            return false;
+    }
+    HttpRangeClient client;
+    client.cancel();
+    auto completed = fake(206, "done", range_headers(0, 3, 4, 4));
+    HttpRangeClient completed_client([completed]() -> std::unique_ptr<IHttpRangeBackend> {
+        return std::make_unique<FakeBackend>(completed);
+    });
+    const auto published = completed_client.get(request());
+    completed_client.cancel();
+    return client.get(request()).error == HttpRangeError::Cancelled &&
+           published.error == HttpRangeError::None && published.response.body.size() == 4 &&
+           completed_client.get(request()).error == HttpRangeError::Cancelled;
+}
+
 std::string partial_response(std::uint64_t first, std::uint64_t last, std::uint64_t total,
                              const std::string& body) {
     return "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(first) + "-" +
@@ -278,6 +365,95 @@ std::string partial_response(std::uint64_t first, std::uint64_t last, std::uint6
 
 std::string loopback_url(const LoopbackHttpServer& server, const std::string& path = "/media") {
     return "http://127.0.0.1:" + std::to_string(server.port()) + path;
+}
+
+class ReadNotifyingBackend final : public IHttpRangeBackend {
+  public:
+    explicit ReadNotifyingBackend(std::shared_ptr<std::promise<void>> entered)
+        : delegate_(make_winhttp_range_backend()), entered_(std::move(entered)) {}
+
+    HttpBackendOpenResult open(const HttpUrl& url, std::uint64_t first, std::uint64_t last,
+                               const HttpTimeouts& timeouts) override {
+        return delegate_->open(url, first, last, timeouts);
+    }
+
+    HttpBackendReadResult read_some(std::uint8_t* destination, std::size_t capacity) override {
+        if (++read_calls_ == 2) {
+            entered_->set_value();
+        }
+        return delegate_->read_some(destination, capacity);
+    }
+
+    void cancel() noexcept override {
+        delegate_->cancel();
+    }
+
+  private:
+    std::unique_ptr<IHttpRangeBackend> delegate_;
+    std::shared_ptr<std::promise<void>> entered_;
+    int read_calls_ = 0;
+};
+
+bool real_winhttp_cancel_header_wait() {
+    std::promise<void> received;
+    auto received_future = received.get_future();
+    LoopbackHttpServer server(
+        [&](const std::string&, std::size_t) {
+            received.set_value();
+            return LoopbackHttpReply{{{partial_response(0, 3, 4, "done"), 2500ms}}};
+        },
+        1);
+    if (!server.valid())
+        return false;
+
+    HttpRangeClient client;
+    auto value = request(loopback_url(server));
+    value.timeouts.connect = 3s;
+    value.timeouts.read = 5s;
+    auto work = std::async(std::launch::async, [&] { return client.get(value); });
+    received_future.wait();
+    const auto started = std::chrono::steady_clock::now();
+    client.cancel();
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const auto result = work.get();
+    std::cout << "[ MEASURE  ] header cancel "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
+    return result.error == HttpRangeError::Cancelled && result.response.body.empty() &&
+           elapsed < 1500ms;
+}
+
+bool real_winhttp_cancel_body_wait() {
+    auto read_entered = std::make_shared<std::promise<void>>();
+    auto read_future = read_entered->get_future();
+    LoopbackHttpServer server(
+        [](const std::string&, std::size_t) {
+            return LoopbackHttpReply{
+                {{"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\n"
+                  "Content-Length: 4\r\nConnection: close\r\n\r\n",
+                  0ms},
+                 {"d", 0ms},
+                 {"one", 2500ms}}};
+        },
+        1);
+    if (!server.valid())
+        return false;
+
+    HttpRangeClient client([read_entered]() -> std::unique_ptr<IHttpRangeBackend> {
+        return std::make_unique<ReadNotifyingBackend>(read_entered);
+    });
+    auto value = request(loopback_url(server));
+    value.timeouts.connect = 3s;
+    value.timeouts.read = 5s;
+    auto work = std::async(std::launch::async, [&] { return client.get(value); });
+    read_future.wait();
+    const auto started = std::chrono::steady_clock::now();
+    client.cancel();
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const auto result = work.get();
+    std::cout << "[ MEASURE  ] body cancel "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
+    return result.error == HttpRangeError::Cancelled && result.response.body.empty() &&
+           elapsed < 1500ms;
 }
 
 bool real_winhttp_range_and_bytes() {
@@ -558,7 +734,7 @@ bool real_winhttp_header_timeout() {
            result.response.body.empty();
 }
 
-} // namespace
+} // 匿名命名空间
 
 int main() {
     const miniav::test::TestCase tests[] = {
@@ -570,6 +746,9 @@ int main() {
         {"redirect hard limit", fake_redirect_limit},
         {"invalid request does not open backend", invalid_request_does_not_open_backend},
         {"same client rejects concurrent request", same_client_rejects_concurrent_request},
+        {"fake cancel during open and read", fake_cancel_while_open_or_read},
+        {"real WinHTTP cancel during header wait", real_winhttp_cancel_header_wait},
+        {"real WinHTTP cancel during body wait", real_winhttp_cancel_body_wait},
         {"real WinHTTP Range and bytes", real_winhttp_range_and_bytes},
         {"real WinHTTP three redirects", real_winhttp_redirect_limit_and_range},
         {"real WinHTTP status and short body", real_winhttp_http_status_and_short_body},

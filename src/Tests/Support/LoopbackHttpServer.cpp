@@ -55,7 +55,7 @@ void close_socket(SOCKET socket) noexcept {
     }
 }
 
-} // namespace
+} // 匿名命名空间
 
 class LoopbackHttpServer::Impl {
   public:
@@ -160,8 +160,7 @@ class LoopbackHttpServer::Impl {
                 break;
             }
 
-            // Keep deliberately segmented replies independent of Nagle and
-            // delayed-ACK coalescing so idle-timeout tests control each gap.
+            // 禁用发送合并，确保分段响应的间隔可控。
             const int no_delay = 1;
             if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
                            reinterpret_cast<const char*>(&no_delay),
@@ -192,6 +191,8 @@ class LoopbackHttpServer::Impl {
             const LoopbackHttpReply reply = handler_(request, index);
             bool send_failed = false;
             for (const LoopbackHttpChunk& chunk : reply.chunks) {
+                if (chunk.before_send)
+                    chunk.before_send();
                 if (chunk.delay_before.count() > 0) {
                     std::this_thread::sleep_for(chunk.delay_before);
                 }
@@ -215,6 +216,8 @@ class LoopbackHttpServer::Impl {
                 }
             }
             close_socket(client);
+            if (reply.after_send)
+                reply.after_send();
         }
         close_listener();
     }
@@ -256,4 +259,4 @@ std::string LoopbackHttpServer::error() const {
     return impl_->error();
 }
 
-} // namespace miniav::test
+} // 测试命名空间
