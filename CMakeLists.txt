@@ -164,6 +164,9 @@ set(
     src/Ffmpeg/FfmpegError.cpp
     src/Media/DataSource/FileDataSource.cpp
     src/Media/DataSource/ByteRingBuffer.cpp
+    src/Media/DataSource/ChunkIndex.cpp
+    src/Media/DataSource/HttpChunkScheduler.cpp
+    src/Media/DataSource/HttpDataSource.cpp
     src/Media/Http/HttpRangeClient.cpp
     src/Media/Http/HttpUrl.cpp
     src/Media/Http/WinHttpRangeBackend.cpp
@@ -348,6 +351,16 @@ if(BUILD_TESTING)
         unit
         30
     )
+
+    miniav_add_test(chunk_index chunk_index_test src/Tests/ChunkIndexTest.cpp unit 10)
+    miniav_add_test(http_chunk_scheduler http_chunk_scheduler_test
+                    src/Tests/HttpChunkSchedulerTest.cpp unit 30)
+
+    add_executable(http_data_source_test src/Tests/HttpDataSourceTest.cpp
+                   src/Tests/Support/LoopbackHttpServer.cpp)
+    target_link_libraries(http_data_source_test PRIVATE miniav_core ws2_32)
+    miniav_enable_warnings(http_data_source_test)
+    miniav_register_test(http_data_source http_data_source_test unit 30)
 
     add_executable(
         http_range_test

@@ -25,7 +25,8 @@ using LoopbackHttpHandler = std::function<LoopbackHttpReply(const std::string&, 
 
 class LoopbackHttpServer {
   public:
-    LoopbackHttpServer(LoopbackHttpHandler handler, std::size_t expected_connections);
+    LoopbackHttpServer(LoopbackHttpHandler handler, std::size_t expected_connections,
+                       bool concurrent = false);
     ~LoopbackHttpServer();
 
     LoopbackHttpServer(const LoopbackHttpServer&) = delete;

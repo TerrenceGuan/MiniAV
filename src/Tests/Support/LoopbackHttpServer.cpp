@@ -59,8 +59,9 @@ void close_socket(SOCKET socket) noexcept {
 
 class LoopbackHttpServer::Impl {
   public:
-    Impl(LoopbackHttpHandler handler, std::size_t expected_connections)
-        : handler_(std::move(handler)), expected_connections_(expected_connections) {
+    Impl(LoopbackHttpHandler handler, std::size_t expected_connections, bool concurrent)
+        : handler_(std::move(handler)), expected_connections_(expected_connections),
+          concurrent_(concurrent) {
         start();
     }
 
@@ -70,6 +71,9 @@ class LoopbackHttpServer::Impl {
         if (worker_.joinable()) {
             worker_.join();
         }
+        for (auto& client : client_workers_)
+            if (client.joinable())
+                client.join();
     }
 
     bool valid() const noexcept {
@@ -160,6 +164,17 @@ class LoopbackHttpServer::Impl {
                 break;
             }
 
+            if (concurrent_) {
+                client_workers_.emplace_back([this, client, index] { handle(client, index); });
+            } else {
+                handle(client, index);
+            }
+        }
+        close_listener();
+    }
+
+    void handle(SOCKET client, std::size_t index) {
+
             // 禁用发送合并，确保分段响应的间隔可控。
             const int no_delay = 1;
             if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
@@ -168,7 +183,7 @@ class LoopbackHttpServer::Impl {
                 const int error = WSAGetLastError();
                 close_socket(client);
                 set_error("TCP_NODELAY failed: " + std::to_string(error));
-                break;
+                return;
             }
 
             std::string request;
@@ -185,7 +200,7 @@ class LoopbackHttpServer::Impl {
             if (request.find("\r\n\r\n") == std::string::npos) {
                 close_socket(client);
                 set_error("client request was incomplete");
-                break;
+                return;
             }
 
             const LoopbackHttpReply reply = handler_(request, index);
@@ -218,8 +233,6 @@ class LoopbackHttpServer::Impl {
             close_socket(client);
             if (reply.after_send)
                 reply.after_send();
-        }
-        close_listener();
     }
 
     void close_listener() noexcept {
@@ -232,6 +245,7 @@ class LoopbackHttpServer::Impl {
 
     LoopbackHttpHandler handler_;
     std::size_t expected_connections_ = 0;
+    bool concurrent_ = false;
     std::atomic<std::uintptr_t> listener_{invalid_socket_value};
     std::atomic<bool> stop_{false};
     std::atomic<bool> valid_{false};
@@ -239,11 +253,12 @@ class LoopbackHttpServer::Impl {
     mutable std::mutex error_mutex_;
     std::string error_;
     std::thread worker_;
+    std::vector<std::thread> client_workers_;
 };
 
 LoopbackHttpServer::LoopbackHttpServer(LoopbackHttpHandler handler,
-                                       std::size_t expected_connections)
-    : impl_(std::make_unique<Impl>(std::move(handler), expected_connections)) {}
+                                       std::size_t expected_connections, bool concurrent)
+    : impl_(std::make_unique<Impl>(std::move(handler), expected_connections, concurrent)) {}
 
 LoopbackHttpServer::~LoopbackHttpServer() = default;
 
