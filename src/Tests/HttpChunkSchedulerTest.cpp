@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -37,6 +38,14 @@ template<class Predicate> bool wait_until(Predicate predicate) {
     return false;
 }
 
+void timed_cancel(HttpChunkScheduler& scheduler, const char* scenario) {
+    const auto start = std::chrono::steady_clock::now();
+    scheduler.cancel();
+    const auto elapsed = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    std::cout << "[ CANCEL ] scenario=" << scenario << " cleanup_ms=" << elapsed << '\n';
+}
+
 bool worker_counts_and_budget() {
     for (std::size_t workers : {1U, 2U, 4U}) {
         auto fake = service();
@@ -45,7 +54,7 @@ bool worker_counts_and_budget() {
         ByteRingBuffer ring(config(workers).ring);
         HttpChunkScheduler scheduler(ring, config(workers),
                                      miniav::test::fake_range_factory(fake));
-        if (!scheduler.open("http://example.test/video") ||
+        if (scheduler.error_code() || !scheduler.open("http://example.test/video") ||
             !fake->wait_requests(workers + 1))
             return false;
         const auto stats = scheduler.stats();
@@ -76,7 +85,7 @@ bool later_ready_does_not_jump_head() {
     const auto waiting = scheduler.stats();
     const auto before = ring.stats();
     if (!ready || waiting.issued != 3 || waiting.slots_in_use != 2 ||
-        waiting.ready_body_bytes != 4 || before.end != 4) {
+        waiting.ready_body_bytes != 4 || waiting.ready_body_peak < 4 || before.end != 4) {
         scheduler.cancel();
         return false;
     }
@@ -130,7 +139,7 @@ bool cancel_credit_and_commit_waits() {
         std::cout << "[ CREDIT ] waiting=" << waiting << " slots="
                   << scheduler.stats().slots_in_use << " issued="
                   << scheduler.stats().issued << '\n';
-        scheduler.cancel();
+        timed_cancel(scheduler, "credit");
         if (!waiting || scheduler.stats().slots_in_use != 0)
             return false;
     }
@@ -152,11 +161,40 @@ bool cancel_credit_and_commit_waits() {
         std::cout << "[ COMMIT WAIT ] first=" << first_committed << " waiting="
                   << waiting << " end=" << ring.stats().end << " issued="
                   << scheduler.stats().issued << '\n';
-        scheduler.cancel();
-        if (!first_committed || !waiting || scheduler.stats().slots_in_use != 0)
+        const auto committing = scheduler.stats().committing_body_bytes;
+        timed_cancel(scheduler, "commit_space");
+        if (!first_committed || !waiting || committing != 4 ||
+            scheduler.stats().slots_in_use != 0 || scheduler.stats().committing_body_bytes != 0)
+            return false;
+    }
+    {
+        auto fake = service();
+        auto value = config(1);
+        value.ring = {16, 12, 4};
+        ByteRingBuffer ring(value.ring);
+        HttpChunkScheduler scheduler(ring, value, miniav::test::fake_range_factory(fake));
+        if (!scheduler.open("http://example.test/video"))
+            return false;
+        const bool waiting = wait_until([&] { return ring.stats().producer_waiters == 1; });
+        timed_cancel(scheduler, "production_permit");
+        if (!waiting || scheduler.stats().slots_in_use != 0)
             return false;
     }
     return true;
+}
+
+bool rejects_worker_count_before_allocation() {
+    auto bad = config(2);
+    bad.download_workers = std::numeric_limits<std::size_t>::max();
+    ByteRingBuffer ring(config(2).ring);
+    try {
+        HttpChunkScheduler scheduler(ring, bad);
+    } catch (const std::invalid_argument&) {
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "task slots allocated before validation: " << error.what() << '\n';
+    }
+    return false;
 }
 
 bool concurrent_cancel_and_partial_start() {
@@ -201,6 +239,7 @@ int main() {
         {"later_ready_does_not_jump_head", later_ready_does_not_jump_head},
         {"cancel_during_first_request", cancel_during_first_request},
         {"cancel_credit_and_commit_waits", cancel_credit_and_commit_waits},
+        {"rejects_worker_count_before_allocation", rejects_worker_count_before_allocation},
         {"concurrent_cancel_and_partial_start", concurrent_cancel_and_partial_start}};
     return miniav::test::run_test_cases("http_chunk_scheduler", tests);
 }

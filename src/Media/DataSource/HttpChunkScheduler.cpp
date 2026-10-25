@@ -29,6 +29,8 @@ bool valid_config(const HttpDataSourceConfig& config) {
 }
 
 std::error_code failure_code(const HttpChunkFailure& failure) {
+    if (failure.error == HttpRangeError::None)
+        return {};
     if (failure.system_error)
         return failure.system_error;
     if (failure.error == HttpRangeError::ConnectTimeout ||
@@ -50,15 +52,19 @@ HttpChunkFailure make_failure(const ChunkRange& range, const HttpRangeResult& re
 }
 }
 
+void HttpDataSourceConfig::validate() const {
+    if (!valid_config(*this))
+        throw std::invalid_argument("invalid HTTP data source configuration");
+}
+
 HttpChunkScheduler::HttpChunkScheduler(ByteRingBuffer& ring, HttpDataSourceConfig config,
                                        HttpBackendFactory backend_factory,
                                        WorkerLauncher launcher)
     : ring_(ring), config_(config), backend_factory_(std::move(backend_factory)),
       launcher_(launcher ? std::move(launcher) :
-                WorkerLauncher([](std::function<void()> run) { return std::thread(std::move(run)); })),
-      slots_(config.download_workers) {
-    if (!valid_config(config))
-        throw std::invalid_argument("invalid HTTP data source configuration");
+                WorkerLauncher([](std::function<void()> run) { return std::thread(std::move(run)); })) {
+    config_.validate();
+    slots_.resize(config_.download_workers);
     clients_.reserve(config_.download_workers);
     workers_.reserve(config_.download_workers);
 }
@@ -147,6 +153,8 @@ bool HttpChunkScheduler::open(const std::string& url) {
                                 url_ = result.response.effective_url;
                                 next_issue_ = 1;
                                 ++stats_.completed;
+                                stats_.committing_body_bytes = result.response.body.size();
+                                stats_.committing_body_peak = result.response.body.size();
                                 admitted = true;
                             }
                         }
@@ -167,6 +175,7 @@ bool HttpChunkScheduler::open(const std::string& url) {
                                     stats_.entries_peak = index_->peak_entries();
                                     stats_.slots_in_use = 0;
                                     stats_.reserved_body_bytes = 0;
+                                    stats_.committing_body_bytes = 0;
                                     success = true;
                                 }
                             }
@@ -249,6 +258,8 @@ void HttpChunkScheduler::clear_slots() noexcept {
     stats_.slots_in_use = 0;
     stats_.reserved_body_bytes = 0;
     stats_.ready_body_bytes = 0;
+    stats_.committing_body_bytes = 0;
+    stats_.active_gets = 0;
 }
 
 void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
@@ -299,6 +310,8 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
             request.timeouts = config_.timeouts;
             auto result = clients_[client_index]->get(request);
             bool failed = false;
+            bool first_failure = false;
+            HttpChunkFailure request_failure;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 --stats_.active_gets;
@@ -313,6 +326,9 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
                     index_->transition(range.number, ChunkState::Downloading, ChunkState::Failed);
                     if (result.error == HttpRangeError::None)
                         result.error = HttpRangeError::ContentRangeMismatch;
+                    request_failure = make_failure(range, result);
+                    // 检测失败和禁止发放共用一个裁决点。
+                    first_failure = record_failure_locked(request_failure);
                 } else {
                     auto* slot = slot_for(range.number);
                     if (!slot || !index_->transition(range.number, ChunkState::Downloading,
@@ -321,12 +337,15 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
                     slot->body = std::move(result.response.body);
                     slot->ready = true;
                     stats_.ready_body_bytes += slot->body.size();
+                    stats_.ready_body_peak = std::max(stats_.ready_body_peak,
+                                                       stats_.ready_body_bytes);
                     ++stats_.completed;
                 }
             }
             changed_.notify_all();
             if (failed) {
-                publish_failure(make_failure(range, result), client_index);
+                if (first_failure)
+                    signal_failure(request_failure, client_index);
                 return;
             }
         }
@@ -369,6 +388,8 @@ void HttpChunkScheduler::drain_ready() noexcept {
                 body = std::move(slot->body);
                 slot->ready = false;
                 stats_.ready_body_bytes -= body.size();
+                stats_.committing_body_bytes = body.size();
+                stats_.committing_body_peak = std::max(stats_.committing_body_peak, body.size());
             }
         }
         if (finish) {
@@ -381,6 +402,7 @@ void HttpChunkScheduler::drain_ready() noexcept {
         if (result != ByteRingStatus::Ok) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                stats_.committing_body_bytes = 0;
                 index_->transition(number, ChunkState::Committing, ChunkState::Failed);
             }
             publish_failure({HttpRangeError::TransportError, 0, {}, number,
@@ -392,6 +414,7 @@ void HttpChunkScheduler::drain_ready() noexcept {
         bool at_end = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            stats_.committing_body_bytes = 0;
             index_->transition(number, ChunkState::Committing, ChunkState::Committed);
             auto* slot = slot_for(number);
             if (slot)
@@ -436,15 +459,24 @@ void HttpChunkScheduler::publish_failure(HttpChunkFailure failure,
     bool first = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ != State::Cancelled && state_ != State::Failed && state_ != State::Finished) {
-            state_ = State::Failed;
-            failure_ = failure;
-            ++stats_.failed;
-            first = true;
-        }
+        first = record_failure_locked(failure);
     }
     if (!first)
         return;
+    signal_failure(failure, exclude_client);
+}
+
+bool HttpChunkScheduler::record_failure_locked(HttpChunkFailure failure) noexcept {
+    if (state_ == State::Cancelled || state_ == State::Failed || state_ == State::Finished)
+        return false;
+    state_ = State::Failed;
+    failure_ = failure;
+    ++stats_.failed;
+    return true;
+}
+
+void HttpChunkScheduler::signal_failure(HttpChunkFailure failure,
+                                        std::size_t exclude_client) noexcept {
     changed_.notify_all();
     ring_.fail(generation_, failure_code(failure));
     cancel_clients(exclude_client);
@@ -494,11 +526,13 @@ void HttpChunkScheduler::join_after_failure() noexcept {
 }
 
 void HttpChunkScheduler::note_read() {
-    const auto snapshot = ring_.stats();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (index_)
+        if (index_) {
+            // 持有索引锁后取窗口，避免旧 end 删除刚提交的记录。
+            const auto snapshot = ring_.stats();
             index_->prune(snapshot.base, snapshot.end);
+        }
     }
     changed_.notify_all();
 }
@@ -534,8 +568,8 @@ HttpChunkStats HttpChunkScheduler::stats() const noexcept {
 }
 
 bool HttpChunkScheduler::fully_resident(std::uint64_t number) const {
-    const auto snapshot = ring_.stats();
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto snapshot = ring_.stats();
     return index_ && index_->fully_resident(number, snapshot.generation,
                                              snapshot.base, snapshot.end);
 }

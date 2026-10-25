@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -66,10 +67,90 @@ bool full_read_and_contract() {
               << " unread=" << ring.peak_unread_bytes
               << " body=" << scheduler.reserved_body_peak
               << " entries=" << scheduler.entries_peak
+              << " ready=" << scheduler.ready_body_peak
+              << " committing=" << scheduler.committing_body_peak
               << " gets=" << scheduler.active_gets_peak << '\n';
     return ring.peak_resident_bytes <= 16 && ring.peak_unread_bytes <= 16 &&
            scheduler.reserved_body_peak <= 8 && scheduler.entries_peak <= 8 &&
+           scheduler.ready_body_peak <= 8 && scheduler.committing_body_peak <= 4 &&
            scheduler.committed == 11 && scheduler.issued == 11;
+}
+
+bool configured_chunks_and_default_budget() {
+    for (const bool defaults : {false, true}) {
+        auto value = defaults ? HttpDataSourceConfig{} : config(4);
+        if (!defaults)
+            value.chunk_bytes = 3;
+        auto fake = service(defaults ? 10U * 1024U * 1024U + 17U : 29U);
+        fake->chunk_bytes = value.chunk_bytes;
+        HttpDataSource source(value, miniav::test::fake_range_factory(fake));
+        if (source.open("http://example.test/video").status != DataSourceOperationStatus::Success)
+            return false;
+        std::vector<std::uint8_t> buffer(64U * 1024U);
+        std::size_t offset = 0;
+        for (;;) {
+            const auto result = source.read(buffer.data(), buffer.size());
+            if (result.status == DataSourceReadStatus::Eof)
+                break;
+            if (result.status != DataSourceReadStatus::Data || result.bytes_read == 0 ||
+                offset + result.bytes_read > fake->bytes.size() ||
+                !std::equal(buffer.begin(), buffer.begin() + result.bytes_read,
+                            fake->bytes.begin() + offset))
+                return false;
+            offset += result.bytes_read;
+        }
+        const auto ring = source.ring_stats();
+        const auto scheduler = source.scheduler_stats();
+        const auto chunks = 1 + (fake->bytes.size() - 1) / value.chunk_bytes;
+        std::cout << "[ CONFIGURED ] C=" << value.ring.capacity << " S=" << value.chunk_bytes
+                  << " W=" << value.download_workers << " total=" << offset
+                  << " resident=" << ring.peak_resident_bytes << " unread=" << ring.peak_unread_bytes
+                  << " body=" << scheduler.reserved_body_peak << " ready=" << scheduler.ready_body_peak
+                  << " committing=" << scheduler.committing_body_peak
+                  << " entries=" << scheduler.entries_peak << '/' << scheduler.entry_limit << '\n';
+        if (offset != fake->bytes.size() || scheduler.issued != chunks ||
+            scheduler.committed != chunks || ring.peak_resident_bytes > value.ring.capacity ||
+            scheduler.reserved_body_peak > value.download_workers * value.chunk_bytes ||
+            scheduler.entries_peak > scheduler.entry_limit)
+            return false;
+    }
+    return true;
+}
+
+bool resident_index_survives_read_commit_races() {
+    for (int round = 0; round < 32; ++round) {
+        auto fake = service(1027);
+        HttpDataSource source(config(), miniav::test::fake_range_factory(fake));
+        if (source.open("http://example.test/video").status != DataSourceOperationStatus::Success)
+            return false;
+        std::vector<std::uint8_t> received;
+        if (!read_all(source, received) || received != fake->bytes)
+            return false;
+        const auto ring = source.ring_stats();
+        for (std::uint64_t number = (ring.base + 3) / 4; number <= (ring.end - 1) / 4;
+             ++number) {
+            if (!source.fully_resident(number)) {
+                std::cerr << "resident record lost: round=" << round << " chunk=" << number
+                          << " base=" << ring.base << " end=" << ring.end << '\n';
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool rejects_configuration_before_storage_allocation() {
+    auto bad = config();
+    bad.ring = {std::numeric_limits<std::size_t>::max(), 1, 0};
+    bad.chunk_bytes = 0;
+    try {
+        HttpDataSource source(bad);
+    } catch (const std::invalid_argument&) {
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "storage allocated before validation: " << error.what() << '\n';
+    }
+    return false;
 }
 
 bool watermarks_stop_and_resume() {
@@ -132,17 +213,43 @@ bool failures_and_cancel() {
         DataSourceReadResult waiting;
         std::thread reader([&] { waiting = source.read(bytes, 4); });
         bool entered = false;
-        for (int i = 0; i < 100000; ++i) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
             if (source.ring_stats().read_waiters == 1) { entered = true; break; }
             std::this_thread::yield();
         }
+        const auto cancel_start = std::chrono::steady_clock::now();
         source.cancel();
         reader.join();
+        std::cout << "[ CANCEL ] scenario=read_and_network cleanup_ms="
+                  << std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - cancel_start).count() << '\n';
         if (!entered || waiting.status != DataSourceReadStatus::Cancelled ||
             source.size().status != DataSourceSizeStatus::Cancelled)
             return false;
     }
     return true;
+}
+
+bool simultaneous_failures_stop_once() {
+    auto fake = service(40);
+    fake->blocked = {1, 2};
+    fake->fail_404 = {1, 2};
+    HttpDataSource source(config(2), miniav::test::fake_range_factory(fake));
+    if (source.open("http://example.test/video").status != DataSourceOperationStatus::Success ||
+        !fake->wait_requests(3))
+        return false;
+    fake->release(1);
+    fake->release(2);
+    std::uint8_t buffer[4];
+    if (source.read(buffer, sizeof(buffer)).status != DataSourceReadStatus::Data ||
+        source.read(buffer, sizeof(buffer)).status != DataSourceReadStatus::Error)
+        return false;
+    const auto stats = source.scheduler_stats();
+    const auto failure = source.last_failure();
+    return stats.failed == 1 && stats.issued == 3 && stats.slots_in_use == 0 &&
+           stats.active_gets == 0 && failure.http_status == 404 &&
+           (failure.number == 1 || failure.number == 2);
 }
 
 bool open_and_timeout_errors() {
@@ -285,8 +392,12 @@ bool concurrent_loopback_requests() {
 int main() {
     const miniav::test::TestCase tests[] = {
         {"full_read_and_contract", full_read_and_contract},
+        {"configured_chunks_and_default_budget", configured_chunks_and_default_budget},
+        {"resident_index_survives_read_commit_races", resident_index_survives_read_commit_races},
+        {"rejects_configuration_before_storage_allocation", rejects_configuration_before_storage_allocation},
         {"watermarks_stop_and_resume", watermarks_stop_and_resume},
         {"failures_and_cancel", failures_and_cancel},
+        {"simultaneous_failures_stop_once", simultaneous_failures_stop_once},
         {"open_and_timeout_errors", open_and_timeout_errors},
         {"loopback_winhttp", loopback_winhttp},
         {"concurrent_loopback_requests", concurrent_loopback_requests}};

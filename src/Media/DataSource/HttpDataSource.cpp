@@ -2,8 +2,15 @@
 
 #include <utility>
 
+namespace {
+ByteRingBufferConfig checked_ring_config(const HttpDataSourceConfig& config) {
+    config.validate();
+    return config.ring;
+}
+} // 匿名命名空间
+
 HttpDataSource::HttpDataSource(HttpDataSourceConfig config, HttpBackendFactory backend_factory)
-    : ring_(config.ring), scheduler_(ring_, config, std::move(backend_factory)) {}
+    : ring_(checked_ring_config(config)), scheduler_(ring_, config, std::move(backend_factory)) {}
 
 HttpDataSource::~HttpDataSource() { cancel(); }
 

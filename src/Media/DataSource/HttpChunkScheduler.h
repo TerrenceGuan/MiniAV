@@ -21,6 +21,9 @@ struct HttpDataSourceConfig {
     std::size_t download_workers = 2;
     std::size_t max_index_entries = 4096;
     HttpTimeouts timeouts;
+
+    // 分配缓冲和任务槽之前校验。
+    void validate() const;
 };
 
 // 首个请求失败的原始信息。
@@ -43,6 +46,9 @@ struct HttpChunkStats {
     std::size_t reserved_body_bytes = 0;
     std::size_t reserved_body_peak = 0;
     std::size_t ready_body_bytes = 0;
+    std::size_t ready_body_peak = 0;
+    std::size_t committing_body_bytes = 0;
+    std::size_t committing_body_peak = 0;
     std::size_t active_gets = 0;
     std::size_t active_gets_peak = 0;
     std::uint64_t issued = 0;
@@ -90,6 +96,8 @@ class HttpChunkScheduler {
     void worker(std::size_t client_index) noexcept;
     void drain_ready() noexcept;
     void publish_failure(HttpChunkFailure failure, std::size_t exclude_client) noexcept;
+    bool record_failure_locked(HttpChunkFailure failure) noexcept;
+    void signal_failure(HttpChunkFailure failure, std::size_t exclude_client) noexcept;
     void cancel_clients(std::size_t exclude_client) noexcept;
     void join_workers() noexcept;
     Slot* slot_for(std::uint64_t number) noexcept;
