@@ -6,6 +6,8 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <windows.h>
+#include <winhttp.h>
 
 namespace {
 constexpr std::size_t no_client = std::numeric_limits<std::size_t>::max();
@@ -18,6 +20,12 @@ bool valid_config(const HttpDataSourceConfig& config) {
         config.timeouts.connect.count() <= 0 || config.timeouts.read.count() <= 0 ||
         config.timeouts.connect.count() > INT_MAX || config.timeouts.read.count() > INT_MAX ||
         config.timeouts.total.count() != 0 ||
+        config.retry.max_retries > 16 ||
+        config.retry.initial_backoff.count() <= 0 ||
+        config.retry.max_backoff < config.retry.initial_backoff ||
+        config.retry.max_backoff.count() > 60000 ||
+        config.retry.consecutive_failure_limit == 0 ||
+        config.retry.consecutive_failure_limit > 64 ||
         config.chunk_bytes > std::numeric_limits<std::size_t>::max() / config.download_workers)
         return false;
     const auto window = config.ring.capacity / config.chunk_bytes +
@@ -52,6 +60,29 @@ HttpChunkFailure make_failure(const ChunkRange& range, const HttpRangeResult& re
 }
 }
 
+HttpFailureClass classify_http_failure(HttpRangeError error, int http_status,
+                                       const std::error_code& system_error) noexcept {
+    switch (error) {
+    case HttpRangeError::None:
+        return HttpFailureClass::Success;
+    case HttpRangeError::Cancelled:
+        return HttpFailureClass::Cancelled;
+    case HttpRangeError::ConnectTimeout:
+    case HttpRangeError::ReadTimeout:
+    case HttpRangeError::ShortBody:
+        return HttpFailureClass::Retryable;
+    case HttpRangeError::UnexpectedHttpStatus:
+        return http_status >= 500 && http_status <= 599 ? HttpFailureClass::Retryable
+                                                        : HttpFailureClass::Permanent;
+    case HttpRangeError::TransportError:
+        return system_error.category() == std::system_category() &&
+                       system_error.value() == ERROR_WINHTTP_CONNECTION_ERROR
+                   ? HttpFailureClass::Retryable : HttpFailureClass::Permanent;
+    default:
+        return HttpFailureClass::Permanent;
+    }
+}
+
 void HttpDataSourceConfig::validate() const {
     if (!valid_config(*this))
         throw std::invalid_argument("invalid HTTP data source configuration");
@@ -71,6 +102,53 @@ HttpChunkScheduler::HttpChunkScheduler(ByteRingBuffer& ring, HttpDataSourceConfi
 
 HttpChunkScheduler::~HttpChunkScheduler() { cancel(); }
 
+std::chrono::milliseconds HttpChunkScheduler::retry_delay(std::size_t failed_attempt) const noexcept {
+    auto delay = config_.retry.initial_backoff;
+    for (std::size_t i = 1; i < failed_attempt && delay < config_.retry.max_backoff; ++i)
+        delay = std::min(config_.retry.max_backoff, delay * 2);
+    return delay;
+}
+
+bool HttpChunkScheduler::wait_backoff(State expected, std::size_t failed_attempt) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (state_ != expected)
+        return false;
+    const auto deadline = std::chrono::steady_clock::now() + retry_delay(failed_attempt);
+    ++stats_.retry_waiters;
+    changed_.wait_until(lock, deadline, [this, expected] { return state_ != expected; });
+    --stats_.retry_waiters;
+    return state_ == expected;
+}
+
+HttpChunkScheduler::AttemptDisposition
+HttpChunkScheduler::on_attempt_failure_locked(HttpChunkFailure& failure) noexcept {
+    if (state_ != State::Active && state_ != State::Opening)
+        return AttemptDisposition::Aborted;
+    const auto category = classify_http_failure(failure.error, failure.http_status,
+                                                failure.system_error);
+    if (category == HttpFailureClass::Cancelled) {
+        failure.terminal_reason = HttpTerminalReason::Internal;
+    } else if (category == HttpFailureClass::Permanent) {
+        failure.terminal_reason = HttpTerminalReason::Permanent;
+    } else if (category == HttpFailureClass::Retryable) {
+        ++stats_.retryable_failures;
+        ++stats_.consecutive_failures_current;
+        stats_.consecutive_failures_peak = std::max(stats_.consecutive_failures_peak,
+                                                    stats_.consecutive_failures_current);
+        // 连续失败阈值优先于同次达到的单片次数上限。
+        if (stats_.consecutive_failures_current >= config_.retry.consecutive_failure_limit)
+            failure.terminal_reason = HttpTerminalReason::ConsecutiveLimit;
+        else if (failure.attempts > config_.retry.max_retries)
+            failure.terminal_reason = HttpTerminalReason::RetryExhausted;
+        else
+            return AttemptDisposition::Retry;
+    } else {
+        failure.terminal_reason = HttpTerminalReason::Internal;
+    }
+    record_failure_locked(failure);
+    return AttemptDisposition::Terminal;
+}
+
 bool HttpChunkScheduler::open(const std::string& url) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -82,7 +160,8 @@ bool HttpChunkScheduler::open(const std::string& url) {
     bool success = false;
     try {
         if (url.empty()) {
-            publish_failure({HttpRangeError::InvalidUrl, 0, {}, 0, 0, 0}, no_client);
+            publish_failure({HttpRangeError::InvalidUrl, 0, {}, 0, 0, 0, 0,
+                             HttpTerminalReason::Permanent}, no_client);
         } else {
             for (std::size_t i = 0; i < config_.download_workers; ++i) {
                 auto client = backend_factory_ ?
@@ -111,21 +190,55 @@ bool HttpChunkScheduler::open(const std::string& url) {
                     std::lock_guard<std::mutex> lock(mutex_);
                     stats_.slots_in_use = stats_.slots_peak = 1;
                     stats_.reserved_body_bytes = stats_.reserved_body_peak = config_.chunk_bytes;
-                    stats_.active_gets = stats_.active_gets_peak = 1;
-                    ++stats_.issued;
+                    stats_.logical_claims = 1;
                 }
-                auto result = clients_[0]->get(request);
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    stats_.active_gets = 0;
+                HttpRangeResult result;
+                bool request_succeeded = false;
+                std::size_t attempts_made = 0;
+                for (std::size_t attempt = 1; ; ++attempt) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        if (state_ != State::Opening)
+                            break;
+                        ++stats_.active_gets;
+                        ++stats_.issued;
+                        if (attempt > 1)
+                            ++stats_.retry_attempts;
+                        update_peaks();
+                    }
+                    attempts_made = attempt;
+                    result = clients_[0]->get(request);
+                    AttemptDisposition disposition = AttemptDisposition::Aborted;
+                    HttpChunkFailure attempt_failure;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        --stats_.active_gets;
+                        if (state_ == State::Opening && result.error == HttpRangeError::None) {
+                            request_succeeded = true;
+                        } else if (state_ == State::Opening) {
+                            attempt_failure = make_failure(first, result);
+                            attempt_failure.attempts = attempt;
+                            disposition = on_attempt_failure_locked(attempt_failure);
+                        }
+                    }
+                    if (request_succeeded)
+                        break;
+                    if (disposition == AttemptDisposition::Terminal) {
+                        signal_failure(attempt_failure, no_client);
+                        break;
+                    }
+                    if (disposition != AttemptDisposition::Retry ||
+                        !wait_backoff(State::Opening, attempt))
+                        break;
                 }
-                if (result.error != HttpRangeError::None) {
-                    publish_failure(make_failure(first, result), no_client);
+                if (!request_succeeded) {
+                    // 失败或取消已经由尝试裁决；不发布第二个错误。
                 } else if (result.response.total_size == 0 ||
                            result.response.total_size >
                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
                     publish_failure({HttpRangeError::ContentRangeMismatch, result.http_status,
-                                     {}, 0, first.first, first.last}, no_client);
+                                     {}, 0, first.first, first.last, attempts_made,
+                                     HttpTerminalReason::Permanent}, no_client);
                 } else {
                     const auto total = result.response.total_size;
                     auto index = std::make_unique<ChunkIndex>(total, config_.chunk_bytes,
@@ -138,7 +251,8 @@ bool HttpChunkScheduler::open(const std::string& url) {
                         result.response.last_byte != actual.last ||
                         result.response.body.size() != actual.length) {
                         publish_failure({HttpRangeError::ContentRangeMismatch,
-                                         result.http_status, {}, 0, first.first, first.last},
+                                         result.http_status, {}, 0, first.first, first.last,
+                                         attempts_made, HttpTerminalReason::Permanent},
                                         no_client);
                     } else {
                         bool admitted = false;
@@ -152,6 +266,7 @@ bool HttpChunkScheduler::open(const std::string& url) {
                                 total_ = total;
                                 url_ = result.response.effective_url;
                                 next_issue_ = 1;
+                                stats_.consecutive_failures_current = 0;
                                 ++stats_.completed;
                                 stats_.committing_body_bytes = result.response.body.size();
                                 stats_.committing_body_peak = result.response.body.size();
@@ -298,8 +413,7 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
                 free_slot->used = true;
                 ++stats_.slots_in_use;
                 stats_.reserved_body_bytes += config_.chunk_bytes;
-                ++stats_.active_gets;
-                ++stats_.issued;
+                ++stats_.logical_claims;
                 update_peaks();
             }
             HttpRangeRequest request;
@@ -308,45 +422,64 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
             request.last_byte = range.last;
             request.max_body_bytes = config_.chunk_bytes;
             request.timeouts = config_.timeouts;
-            auto result = clients_[client_index]->get(request);
-            bool failed = false;
-            bool first_failure = false;
-            HttpChunkFailure request_failure;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                --stats_.active_gets;
-                if (state_ != State::Active)
-                    return;
-                if (result.error != HttpRangeError::None ||
-                    result.response.total_size != total_ ||
-                    result.response.first_byte != range.first ||
-                    result.response.last_byte != range.last ||
-                    result.response.body.size() != range.length) {
-                    failed = true;
-                    index_->transition(range.number, ChunkState::Downloading, ChunkState::Failed);
-                    if (result.error == HttpRangeError::None)
-                        result.error = HttpRangeError::ContentRangeMismatch;
-                    request_failure = make_failure(range, result);
-                    // 检测失败和禁止发放共用一个裁决点。
-                    first_failure = record_failure_locked(request_failure);
-                } else {
-                    auto* slot = slot_for(range.number);
-                    if (!slot || !index_->transition(range.number, ChunkState::Downloading,
-                                                      ChunkState::Ready))
-                        throw std::runtime_error("chunk ready transition failed");
-                    slot->body = std::move(result.response.body);
-                    slot->ready = true;
-                    stats_.ready_body_bytes += slot->body.size();
-                    stats_.ready_body_peak = std::max(stats_.ready_body_peak,
-                                                       stats_.ready_body_bytes);
-                    ++stats_.completed;
+            for (std::size_t attempt = 1; ; ++attempt) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (state_ != State::Active)
+                        return;
+                    ++stats_.active_gets;
+                    ++stats_.issued;
+                    if (attempt > 1)
+                        ++stats_.retry_attempts;
+                    update_peaks();
                 }
-            }
-            changed_.notify_all();
-            if (failed) {
-                if (first_failure)
+                auto result = clients_[client_index]->get(request);
+                AttemptDisposition disposition = AttemptDisposition::Aborted;
+                HttpChunkFailure request_failure;
+                bool accepted = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    --stats_.active_gets;
+                    if (state_ != State::Active)
+                        return;
+                    if (result.error == HttpRangeError::None &&
+                        (result.response.total_size != total_ ||
+                         result.response.first_byte != range.first ||
+                         result.response.last_byte != range.last ||
+                         result.response.body.size() != range.length))
+                        result.error = HttpRangeError::ContentRangeMismatch;
+                    if (result.error != HttpRangeError::None) {
+                        request_failure = make_failure(range, result);
+                        request_failure.attempts = attempt;
+                        disposition = on_attempt_failure_locked(request_failure);
+                        if (disposition == AttemptDisposition::Terminal)
+                            index_->transition(range.number, ChunkState::Downloading,
+                                               ChunkState::Failed);
+                    } else {
+                        auto* slot = slot_for(range.number);
+                        if (!slot || !index_->transition(range.number, ChunkState::Downloading,
+                                                          ChunkState::Ready))
+                            throw std::runtime_error("chunk ready transition failed");
+                        slot->body = std::move(result.response.body);
+                        slot->ready = true;
+                        stats_.ready_body_bytes += slot->body.size();
+                        stats_.ready_body_peak = std::max(stats_.ready_body_peak,
+                                                           stats_.ready_body_bytes);
+                        stats_.consecutive_failures_current = 0;
+                        ++stats_.completed;
+                        accepted = true;
+                    }
+                }
+                changed_.notify_all();
+                if (accepted)
+                    break;
+                if (disposition == AttemptDisposition::Terminal) {
                     signal_failure(request_failure, client_index);
-                return;
+                    return;
+                }
+                if (disposition != AttemptDisposition::Retry ||
+                    !wait_backoff(State::Active, attempt))
+                    return;
             }
         }
     } catch (...) {
@@ -469,6 +602,11 @@ void HttpChunkScheduler::publish_failure(HttpChunkFailure failure,
 bool HttpChunkScheduler::record_failure_locked(HttpChunkFailure failure) noexcept {
     if (state_ == State::Cancelled || state_ == State::Failed || state_ == State::Finished)
         return false;
+    if (failure.terminal_reason == HttpTerminalReason::None)
+        failure.terminal_reason = HttpTerminalReason::Internal;
+    // 包含 Client 成功后被源级大小/范围检查拒绝的尝试；请求前错误不计尝试。
+    if (failure.terminal_reason == HttpTerminalReason::Permanent && failure.attempts != 0)
+        ++stats_.permanent_failures;
     state_ = State::Failed;
     failure_ = failure;
     ++stats_.failed;

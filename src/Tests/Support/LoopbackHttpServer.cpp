@@ -230,7 +230,14 @@ class LoopbackHttpServer::Impl {
                     break;
                 }
             }
-            close_socket(client);
+            if (reply.reset_after_send) {
+                linger reset{1, 0};
+                setsockopt(client, SOL_SOCKET, SO_LINGER,
+                           reinterpret_cast<const char*>(&reset), sizeof(reset));
+                closesocket(client);
+            } else {
+                close_socket(client);
+            }
             if (reply.after_send)
                 reply.after_send();
     }

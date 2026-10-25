@@ -19,6 +19,7 @@ struct LoopbackHttpChunk {
 struct LoopbackHttpReply {
     std::vector<LoopbackHttpChunk> chunks;
     std::function<void()> after_send{}; // 响应结束通知。
+    bool reset_after_send = false; // 测试专用：发送后以 TCP RST 断开。
 };
 
 using LoopbackHttpHandler = std::function<LoopbackHttpReply(const std::string&, std::size_t)>;

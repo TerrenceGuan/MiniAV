@@ -10,6 +10,8 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include <windows.h>
+#include <winhttp.h>
 
 namespace {
 HttpDataSourceConfig config(std::size_t workers) {
@@ -231,6 +233,75 @@ bool concurrent_cancel_and_partial_start() {
     }
     return true;
 }
+
+bool retry_classification_and_config() {
+    using C = HttpFailureClass;
+    const std::error_code none;
+    const std::error_code reset(ERROR_WINHTTP_CONNECTION_ERROR, std::system_category());
+    const std::error_code unknown(12345, std::system_category());
+    if (classify_http_failure(HttpRangeError::None, 206, none) != C::Success ||
+        classify_http_failure(HttpRangeError::Cancelled, 0, none) != C::Cancelled ||
+        classify_http_failure(HttpRangeError::ConnectTimeout, 0, none) != C::Retryable ||
+        classify_http_failure(HttpRangeError::ReadTimeout, 0, none) != C::Retryable ||
+        classify_http_failure(HttpRangeError::ShortBody, 206, none) != C::Retryable ||
+        classify_http_failure(HttpRangeError::UnexpectedHttpStatus, 500, none) != C::Retryable ||
+        classify_http_failure(HttpRangeError::UnexpectedHttpStatus, 599, none) != C::Retryable ||
+        classify_http_failure(HttpRangeError::UnexpectedHttpStatus, 499, none) != C::Permanent ||
+        classify_http_failure(HttpRangeError::UnexpectedHttpStatus, 600, none) != C::Permanent ||
+        classify_http_failure(HttpRangeError::UnexpectedHttpStatus, 429, none) != C::Permanent ||
+        classify_http_failure(HttpRangeError::TransportError, 0, reset) != C::Retryable ||
+        classify_http_failure(HttpRangeError::TransportError, 0, unknown) != C::Permanent ||
+        classify_http_failure(HttpRangeError::TransportError, 0,
+            {ERROR_WINHTTP_CONNECTION_ERROR, std::generic_category()}) != C::Permanent)
+        return false;
+    for (const auto error : {HttpRangeError::InvalidRequest, HttpRangeError::InvalidUrl,
+             HttpRangeError::UnsupportedScheme, HttpRangeError::ConcurrentRequestNotAllowed,
+             HttpRangeError::Forbidden, HttpRangeError::NotFound,
+             HttpRangeError::RangeNotSatisfiable, HttpRangeError::RangeNotSupported,
+             HttpRangeError::MalformedResponse, HttpRangeError::HeaderTooLarge,
+             HttpRangeError::MissingRequiredHeader, HttpRangeError::UnsupportedTransferEncoding,
+             HttpRangeError::UnsupportedContentEncoding,
+             HttpRangeError::ConflictingHeader, HttpRangeError::ContentRangeMismatch,
+             HttpRangeError::ContentLengthMismatch, HttpRangeError::ResponseBodyTooLarge,
+             HttpRangeError::RedirectError, HttpRangeError::RedirectLimitExceeded,
+             HttpRangeError::RedirectLoop}) {
+        if (classify_http_failure(error, 0, none) != C::Permanent)
+            return false;
+    }
+    auto value = config(2);
+    value.validate();
+    const auto rejected = [&](HttpDataSourceConfig bad) {
+        try { bad.validate(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    value.retry.max_retries = 17;
+    if (!rejected(value)) return false;
+    value = config(2);
+    value.retry.initial_backoff = std::chrono::milliseconds(0);
+    if (!rejected(value)) return false;
+    value = config(2);
+    value.retry.max_backoff = std::chrono::milliseconds(10);
+    if (!rejected(value)) return false;
+    value = config(2);
+    value.retry.consecutive_failure_limit = 0;
+    if (!rejected(value)) return false;
+    value = config(2);
+    value.retry.consecutive_failure_limit = 65;
+    if (!rejected(value)) return false;
+    value = config(2);
+    value.retry.max_backoff = std::chrono::milliseconds(60001);
+    if (!rejected(value)) return false;
+    value = config(2);
+    value.retry.max_retries = 0;
+    value.retry.consecutive_failure_limit = 1;
+    value.validate();
+    value.retry.max_retries = 16;
+    value.retry.consecutive_failure_limit = 64;
+    value.retry.initial_backoff = std::chrono::milliseconds(60000);
+    value.retry.max_backoff = value.retry.initial_backoff;
+    value.validate();
+    return true;
+}
 }
 
 int main() {
@@ -240,6 +311,7 @@ int main() {
         {"cancel_during_first_request", cancel_during_first_request},
         {"cancel_credit_and_commit_waits", cancel_credit_and_commit_waits},
         {"rejects_worker_count_before_allocation", rejects_worker_count_before_allocation},
-        {"concurrent_cancel_and_partial_start", concurrent_cancel_and_partial_start}};
+        {"concurrent_cancel_and_partial_start", concurrent_cancel_and_partial_start},
+        {"retry_classification_and_config", retry_classification_and_config}};
     return miniav::test::run_test_cases("http_chunk_scheduler", tests);
 }

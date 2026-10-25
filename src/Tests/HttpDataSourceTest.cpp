@@ -277,7 +277,9 @@ bool open_and_timeout_errors() {
         if (result.status != DataSourceReadStatus::Error ||
             result.error != std::errc::timed_out ||
             source.last_failure().error != HttpRangeError::ReadTimeout ||
-            source.scheduler_stats().issued != 2)
+            source.last_failure().attempts != 3 ||
+            source.last_failure().terminal_reason != HttpTerminalReason::RetryExhausted ||
+            source.scheduler_stats().issued != 4)
             return false;
     }
     {

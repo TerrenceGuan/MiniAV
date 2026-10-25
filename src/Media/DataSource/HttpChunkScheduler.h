@@ -4,6 +4,7 @@
 #include "Media/DataSource/ChunkIndex.h"
 #include "Media/Http/HttpRangeClient.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,19 @@
 #include <thread>
 #include <vector>
 
+enum class HttpFailureClass { Success, Retryable, Permanent, Cancelled };
+HttpFailureClass classify_http_failure(HttpRangeError error, int http_status,
+                                       const std::error_code& system_error) noexcept;
+
+enum class HttpTerminalReason { None, Permanent, RetryExhausted, ConsecutiveLimit, Internal };
+
+struct HttpRetryPolicy {
+    std::size_t max_retries = 2;
+    std::chrono::milliseconds initial_backoff{100};
+    std::chrono::milliseconds max_backoff{1000};
+    std::size_t consecutive_failure_limit = 4;
+};
+
 // 下载参数。
 struct HttpDataSourceConfig {
     ByteRingBufferConfig ring;
@@ -21,12 +35,13 @@ struct HttpDataSourceConfig {
     std::size_t download_workers = 2;
     std::size_t max_index_entries = 4096;
     HttpTimeouts timeouts;
+    HttpRetryPolicy retry;
 
     // 分配缓冲和任务槽之前校验。
     void validate() const;
 };
 
-// 首个请求失败的原始信息。
+// 首个触发终态的原始错误；临时失败仅计入聚合统计。
 struct HttpChunkFailure {
     HttpRangeError error = HttpRangeError::None;
     int http_status = 0;
@@ -34,6 +49,8 @@ struct HttpChunkFailure {
     std::uint64_t number = 0;
     std::uint64_t first = 0;
     std::uint64_t last = 0;
+    std::size_t attempts = 0;
+    HttpTerminalReason terminal_reason = HttpTerminalReason::None;
 };
 
 // 调度和预算快照。
@@ -56,6 +73,13 @@ struct HttpChunkStats {
     std::uint64_t committed = 0;
     std::uint64_t failed = 0;
     std::uint64_t next_commit = 0;
+    std::uint64_t logical_claims = 0;
+    std::uint64_t retry_attempts = 0;
+    std::uint64_t retryable_failures = 0;
+    std::uint64_t permanent_failures = 0;
+    std::size_t consecutive_failures_current = 0;
+    std::size_t consecutive_failures_peak = 0;
+    std::size_t retry_waiters = 0;
 };
 
 // 独立下载调度器；由外部持有的缓冲区提供读取通道。
@@ -86,6 +110,7 @@ class HttpChunkScheduler {
 
   private:
     enum class State { New, Opening, Active, Finished, Failed, Cancelled };
+    enum class AttemptDisposition { Retry, Terminal, Aborted };
     struct Slot {
         std::uint64_t number = 0;
         std::vector<std::uint8_t> body;
@@ -97,6 +122,9 @@ class HttpChunkScheduler {
     void drain_ready() noexcept;
     void publish_failure(HttpChunkFailure failure, std::size_t exclude_client) noexcept;
     bool record_failure_locked(HttpChunkFailure failure) noexcept;
+    AttemptDisposition on_attempt_failure_locked(HttpChunkFailure& failure) noexcept;
+    bool wait_backoff(State expected, std::size_t failed_attempt);
+    std::chrono::milliseconds retry_delay(std::size_t failed_attempt) const noexcept;
     void signal_failure(HttpChunkFailure failure, std::size_t exclude_client) noexcept;
     void cancel_clients(std::size_t exclude_client) noexcept;
     void join_workers() noexcept;
