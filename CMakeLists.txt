@@ -163,6 +163,7 @@ set(
     src/Decoder/FfmpegDecoder.cpp
     src/Ffmpeg/FfmpegError.cpp
     src/Media/DataSource/FileDataSource.cpp
+    src/Media/DataSource/ByteRingBuffer.cpp
     src/Media/Http/HttpRangeClient.cpp
     src/Media/Http/HttpUrl.cpp
     src/Media/Http/WinHttpRangeBackend.cpp
@@ -338,6 +339,14 @@ if(BUILD_TESTING)
         src/Tests/DataSourceTest.cpp
         unit
         10
+    )
+
+    miniav_add_test(
+        byte_ring_buffer
+        byte_ring_buffer_test
+        src/Tests/ByteRingBufferTest.cpp
+        unit
+        30
     )
 
     add_executable(
