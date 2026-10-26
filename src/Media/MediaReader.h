@@ -50,6 +50,10 @@ public:
     PacketReadResult read_one_packet(AVPacketPtr& packet);
 
 private:
+    static int reject_external_io(AVFormatContext* context, AVIOContext** stream,
+                                  const char* url, int flags,
+                                  AVDictionary** options) noexcept;
+    bool external_io_rejected_ = false;
     std::shared_ptr<PlaybackIoInterrupt> io_interrupt_;
     std::unique_ptr<DataSourceAvioBridge> avio_bridge_;
     AVFormatContextPtr format_context_;

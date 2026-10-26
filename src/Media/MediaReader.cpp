@@ -8,12 +8,15 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
+#include <cerrno>
 #include <cstdint>
 #include <cmath>
 #include <memory>
 #include <limits>
 
 namespace {
+constexpr const char* external_resource_error =
+    "Media references external resources; only a single static media file is supported";
 struct OperationDeadline {
     explicit OperationDeadline(const std::shared_ptr<PlaybackIoInterrupt>& value)
         : interrupt(value) { interrupt->begin_operation(); }
@@ -30,6 +33,17 @@ MediaReader::~MediaReader() {
     avio_bridge_.reset();
 }
 
+int MediaReader::reject_external_io(AVFormatContext* context, AVIOContext** stream,
+                                     const char*, int, AVDictionary**) noexcept {
+    // Custom pb covers the main input only. Nested demuxer I/O must not bypass
+    // IDataSource, its budgets, retry rules, or cancellation path.
+    if (stream)
+        *stream = nullptr;
+    if (context && context->opaque)
+        static_cast<MediaReader*>(context->opaque)->external_io_rejected_ = true;
+    return AVERROR(ENOSYS);
+}
+
 void MediaReader::set_io_interrupt(std::shared_ptr<PlaybackIoInterrupt> interrupt) {
     if (interrupt && !format_context_ && !avio_bridge_)
         io_interrupt_ = std::move(interrupt);
@@ -43,6 +57,7 @@ bool MediaReader::open(const std::string& path)
     last_error_message_.clear();
     last_av_result_ = 0;
     last_raw_av_result_ = 0;
+    external_io_rejected_ = false;
     video_stream_index_ = -1;
     audio_stream_index_ = -1;
     if (path.empty() || io_interrupt_->interrupted()) {
@@ -86,15 +101,19 @@ bool MediaReader::open(const std::string& path)
     }
     ctx->pb = avio_bridge_->context();
     ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    ctx->opaque = this;
+    ctx->io_open = &MediaReader::reject_external_io;
     ctx->interrupt_callback.callback = &DataSourceAvioBridge::interrupt_callback;
     ctx->interrupt_callback.opaque = io_interrupt_.get();
     int result = avformat_open_input(&ctx, nullptr, nullptr, nullptr);
     last_raw_av_result_ = result;
-    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT : result;
+    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT :
+        external_io_rejected_ ? AVERROR(ENOSYS) : result;
     format_context_.reset(ctx);
-    if (result < 0) {
+    if (result < 0 || external_io_rejected_) {
         last_error_message_ = io_interrupt_->timed_out() ? "Media open timed out" :
             io_interrupt_->interrupted() ? "Media open cancelled" :
+            external_io_rejected_ ? external_resource_error :
             "avformat_open_input: " + ffmpeg_error(result) + "; " +
                 avio_bridge_->diagnostic();
         if (cancelled())
@@ -107,12 +126,14 @@ bool MediaReader::open(const std::string& path)
     }
     result = avformat_find_stream_info( format_context_.get(), nullptr);
     last_raw_av_result_ = result;
-    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT : result;
+    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT :
+        external_io_rejected_ ? AVERROR(ENOSYS) : result;
 
-    if(result < 0)
+    if(result < 0 || external_io_rejected_)
     {
         last_error_message_ = io_interrupt_->timed_out() ? "Media open timed out" :
             io_interrupt_->interrupted() ? "Media open cancelled" :
+            external_io_rejected_ ? external_resource_error :
             "avformat_find_stream_info: " + ffmpeg_error(result) + "; " +
                 avio_bridge_->diagnostic();
         if (cancelled())
@@ -279,6 +300,12 @@ PacketReadResult MediaReader::read_one_packet(AVPacketPtr& packet)
                                           : PacketReadResult::Stopped;
     }
 
+    if (external_io_rejected_) {
+        last_av_result_ = AVERROR(ENOSYS);
+        last_error_message_ = external_resource_error;
+        return PacketReadResult::Error;
+    }
+
     if(ret == AVERROR_EOF)
     {
         return PacketReadResult::Eof;
@@ -335,6 +362,12 @@ bool MediaReader::seek_seconds(double seconds)
             "Media seek timed out" : "Media seek cancelled";
         if (io_interrupt_->timed_out())
             LOG_ERROR(last_error_message_);
+        return false;
+    }
+
+    if (external_io_rejected_) {
+        last_av_result_ = AVERROR(ENOSYS);
+        last_error_message_ = external_resource_error;
         return false;
     }
 

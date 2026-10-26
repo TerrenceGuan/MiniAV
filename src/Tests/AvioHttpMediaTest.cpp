@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
+#include <cmath>
 #include <condition_variable>
 #include <fstream>
 #include <iostream>
@@ -169,6 +171,20 @@ bool reader_http_open_seek_and_404() {
     if (reader.read_one_packet(after_seek) != PacketReadResult::Packet ||
         !after_seek || after_seek->pts == AV_NOPTS_VALUE)
         return false;
+    bool eof = false;
+    for (int i = 0; i < 1000; ++i) {
+        AVPacketPtr packet;
+        const auto result = reader.read_one_packet(packet);
+        if (result == PacketReadResult::Eof) {
+            eof = true;
+            break;
+        }
+        if (result != PacketReadResult::Packet)
+            return false;
+    }
+    if (!eof || !reader.seek_seconds(7.0) ||
+        reader.read_one_packet(after_seek) != PacketReadResult::Packet)
+        return false;
     reader.request_stop();
     AVPacketPtr stopped;
     if (reader.read_one_packet(stopped) != PacketReadResult::Stopped)
@@ -197,6 +213,19 @@ bool controller_http_playback_seek_stop() {
             return controller.status().player.state == PlayerState::Playing;
         }, 5s, 5ms))
         return false;
+    if (!controller.submit({PlayerCommandType::Pause, ""}) ||
+        !miniav::test::wait_until([&] {
+            return controller.status().player.state == PlayerState::Paused;
+        }, 3s, 5ms))
+        return false;
+    const auto paused_position = controller.status().player.position_seconds;
+    std::this_thread::sleep_for(80ms);
+    if (std::abs(controller.status().player.position_seconds - paused_position) > 0.15 ||
+        !controller.submit({PlayerCommandType::Resume, ""}) ||
+        !miniav::test::wait_until([&] {
+            return controller.status().player.state == PlayerState::Playing;
+        }, 3s, 5ms))
+        return false;
     if (!controller.submit({PlayerCommandType::Seek, "", 7.0}) ||
         !miniav::test::wait_until([&] {
             const auto status = controller.status();
@@ -215,6 +244,69 @@ bool controller_http_playback_seek_stop() {
         return false;
     std::cout << "[ HTTP PLAYER ] range_requests=" << ranges.load() << '\n';
     return ranges.load() >= 2;
+}
+
+bool controller_http_natural_eof() {
+    std::atomic<std::size_t> ranges{0};
+    miniav::test::LoopbackHttpServer server(
+        [&](const std::string& request, std::size_t) {
+            return reply_for(request, ranges);
+        }, 64, true);
+    if (!server.valid())
+        return false;
+    AsyncPlayerController controller(miniav::test::make_test_pipeline_factory());
+    const auto url = "http://127.0.0.1:" + std::to_string(server.port()) + "/video";
+    if (!controller.submit({PlayerCommandType::Open, url}) ||
+        !miniav::test::wait_until([&] {
+            const auto state = controller.status().player.state;
+            return state == PlayerState::Completed || state == PlayerState::Error;
+        }, 14s, 10ms))
+        return false;
+    const auto status = controller.status();
+    std::cout << "[ HTTP EOF ] state=" << player_state_name(status.player.state)
+              << " position_s=" << status.player.position_seconds
+              << " range_requests=" << ranges.load() << '\n';
+    return status.player.state == PlayerState::Completed &&
+           status.player.error_message.empty() &&
+           status.player.position_seconds >= 9.0 && ranges.load() >= 2;
+}
+
+bool nested_external_resource_is_rejected() {
+    std::atomic<std::size_t> ranges{0};
+    std::atomic<std::size_t> external_requests{0};
+    std::string playlist;
+    miniav::test::LoopbackHttpServer server(
+        [&](const std::string& request, std::size_t) {
+            if (request.find("GET /segment.mp4 ") != std::string::npos) {
+                ++external_requests;
+                miniav::test::LoopbackHttpReply reply;
+                reply.chunks.push_back({"HTTP/1.1 404 Not Found\r\n"
+                                        "Content-Length: 0\r\nConnection: close\r\n\r\n"});
+                return reply;
+            }
+            return reply_for(request, ranges, playlist);
+        }, 16, true);
+    if (!server.valid())
+        return false;
+    const auto base = "http://127.0.0.1:" + std::to_string(server.port());
+    playlist = "<?xml version=\"1.0\"?>\n"
+        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" "
+        "mediaPresentationDuration=\"PT10S\" minBufferTime=\"PT1S\" "
+        "profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\">"
+        "<Period duration=\"PT10S\"><AdaptationSet mimeType=\"video/mp4\" "
+        "contentType=\"video\"><Representation id=\"0\" codecs=\"avc1.640028\" "
+        "bandwidth=\"700000\"><BaseURL>" + base + "/segment.mp4</BaseURL>"
+        "<SegmentBase indexRange=\"512-1023\"><Initialization range=\"0-511\"/>"
+        "</SegmentBase></Representation></AdaptationSet></Period></MPD>";
+    MediaReader reader;
+    const bool opened = reader.open(base + "/playlist.mpd");
+    std::cout << "[ EXTERNAL IO ] opened=" << opened
+              << " source_ranges=" << ranges.load()
+              << " external_requests=" << external_requests.load()
+              << " error=" << reader.last_error_message() << '\n';
+    return !opened && ranges.load() == 1 && external_requests.load() == 0 &&
+           reader.last_av_result() == AVERROR(ENOSYS) &&
+           reader.last_error_message().find("external resources") != std::string::npos;
 }
 
 bool controller_404_and_retry_terminal() {
@@ -882,6 +974,8 @@ int main(int argc, char** argv) {
         {"AVIO read Stop and playback deadline", bridge_stop_and_timeout},
         {"real WinHTTP media open, seek and 404", reader_http_open_seek_and_404},
         {"controller HTTP playback, seek and Stop", controller_http_playback_seek_stop},
+        {"controller HTTP natural EOF", controller_http_natural_eof},
+        {"nested external resource is rejected", nested_external_resource_is_rejected},
         {"controller HTTP 404 and bounded retry failure", controller_404_and_retry_terminal},
         {"controller disconnect reaches bounded Error", controller_disconnect_reaches_bounded_error},
         {"controller Stop interrupts network Open", controller_stop_interrupts_open},
