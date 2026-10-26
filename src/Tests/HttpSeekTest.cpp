@@ -52,7 +52,8 @@ bool positions_eof_and_invalid_do_not_move() {
     HttpDataSource source(config(), miniav::test::fake_range_factory(fake));
     if (source.seek(0, SeekOrigin::Begin).error != std::errc::bad_file_descriptor ||
         source.open("http://example.test/video").status != DataSourceOperationStatus::Success ||
-        !read_byte(source, 0) || !read_byte(source, 1) || !read_byte(source, 2))
+        !read_byte(source, 0) || !read_byte(source, 1) || !read_byte(source, 2) ||
+        !eventually([&] { return source.fully_resident(2); }))
         return false;
     const auto before = source.scheduler_stats().issued;
     if (source.seek(0, SeekOrigin::Current).status != DataSourceOperationStatus::Success ||
@@ -327,6 +328,79 @@ bool seek_worker_start_failure_cleans_up() {
            stats.failed == 1 && stats.slots_in_use == 0 &&
            stats.active_gets == 0 && stats.reserved_body_bytes == 0;
 }
+
+bool repeated_seek_read_matches_byte_model() {
+    for (const auto workers : {1U, 3U}) {
+        auto fake = service(137);
+        fake->chunk_bytes = 5;
+        auto value = config(17, workers);
+        value.chunk_bytes = 5;
+        HttpDataSource source(value, miniav::test::fake_range_factory(fake));
+        if (source.open("http://example.test/video").status != DataSourceOperationStatus::Success)
+            return false;
+        std::uint64_t position = 0;
+        std::uint32_t random = 0x1234abcdU;
+        for (std::size_t step = 0; step < 300; ++step) {
+            random = random * 1664525U + 1013904223U;
+            if (step % 3 != 2) {
+                const auto target = static_cast<std::uint64_t>(random % 138U);
+                const auto origin = static_cast<SeekOrigin>(step % 3);
+                const auto base = origin == SeekOrigin::Begin ? 0 :
+                                  origin == SeekOrigin::Current ? position : 137;
+                const auto offset = static_cast<std::int64_t>(target) -
+                                    static_cast<std::int64_t>(base);
+                if (source.seek(offset, origin).status != DataSourceOperationStatus::Success)
+                    return false;
+                position = target;
+            }
+            std::uint8_t bytes[11]{};
+            const auto capacity = static_cast<std::size_t>(1 + random % 11U);
+            const auto read = source.read(bytes, capacity);
+            if (position == fake->bytes.size()) {
+                if (read.status != DataSourceReadStatus::Eof)
+                    return false;
+            } else {
+                if (read.status != DataSourceReadStatus::Data || read.bytes_read == 0 ||
+                    read.bytes_read > capacity || position + read.bytes_read > fake->bytes.size() ||
+                    !std::equal(bytes, bytes + read.bytes_read, fake->bytes.begin() + position))
+                    return false;
+                position += read.bytes_read;
+            }
+        }
+        const auto stats = source.scheduler_stats();
+        const auto ring = source.ring_stats();
+        std::cout << "[ SEEK MODEL ] workers=" << workers << " operations=300"
+                  << " seeks=" << stats.seeks << " hits=" << stats.cache_hit_seeks
+                  << " ring_peak=" << ring.peak_resident_bytes
+                  << " body_peak=" << stats.reserved_body_peak << '\n';
+        if (stats.failed != 0 || stats.slots_peak > workers ||
+            stats.reserved_body_peak > workers * 5 || ring.peak_resident_bytes > 17 ||
+            stats.entries_peak > stats.entry_limit)
+            return false;
+    }
+    return true;
+}
+
+bool cancel_wakes_pending_seek_prefix() {
+    auto fake = service(40);
+    fake->blocked.insert(5);
+    HttpDataSource source(config(), miniav::test::fake_range_factory(fake));
+    if (source.open("http://example.test/video").status != DataSourceOperationStatus::Success ||
+        source.seek(21, SeekOrigin::Begin).status != DataSourceOperationStatus::Success)
+        return false;
+    DataSourceReadResult result;
+    std::uint8_t byte = 0;
+    std::thread reader([&] { result = source.read(&byte, 1); });
+    const bool waiting = eventually([&] { return source.ring_stats().read_waiters == 1; });
+    source.cancel();
+    reader.join();
+    source.cancel();
+    const auto stats = source.scheduler_stats();
+    return waiting && result.status == DataSourceReadStatus::Cancelled &&
+           result.bytes_read == 0 && stats.active_gets == 0 &&
+           stats.slots_in_use == 0 && stats.reserved_body_bytes == 0 &&
+           source.last_failure().terminal_reason == HttpTerminalReason::None;
+}
 } // namespace
 
 int main() {
@@ -342,6 +416,8 @@ int main() {
         {"consecutive failures survive seek", consecutive_failures_survive_seek},
         {"immediate network failure after seek is read error", immediate_network_failure_after_seek_is_read_error},
         {"seek worker start failure cleans up", seek_worker_start_failure_cleans_up},
+        {"repeated seek read matches byte model", repeated_seek_read_matches_byte_model},
+        {"cancel wakes pending seek prefix", cancel_wakes_pending_seek_prefix},
     };
     return miniav::test::run_test_cases("http_seek", cases);
 }
