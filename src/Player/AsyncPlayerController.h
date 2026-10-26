@@ -14,6 +14,7 @@
 #include <thread>
 
 class MediaPipeline;
+class PlaybackIoInterrupt;
 
 enum class PlayerCommandType
 {
@@ -114,6 +115,8 @@ private:
 
     bool close_requested_ = false;
     bool closed_ = false;
+    bool stop_pending_ = false;
+    std::shared_ptr<PlaybackIoInterrupt> active_io_interrupt_;
 
     // These members are owned by worker_ and are declared before it so they
     // are fully initialized before the thread starts.

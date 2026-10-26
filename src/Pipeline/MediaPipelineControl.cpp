@@ -465,7 +465,9 @@ bool MediaPipeline::handle_pending_seek()
     //AVFormatContext 仍然只由 Demux thread 操作。
     if(!reader_.seek_seconds(*seek_target))
     {
-        report_error("Seek", "MediaReader seek failed");
+        if (!running_.load() || reader_.cancelled())
+            return true;
+        report_error("Seek", reader_.last_error_message());
 
         return false;
     }

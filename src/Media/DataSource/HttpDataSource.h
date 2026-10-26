@@ -4,6 +4,7 @@
 #include "Media/DataSource/IDataSource.h"
 
 #include <atomic>
+#include <chrono>
 
 // 顺序读取的 HTTP 数据源；普通调用由调用方串行，取消可并发。
 class HttpDataSource final : public IDataSource {
@@ -33,4 +34,8 @@ class HttpDataSource final : public IDataSource {
     std::uint64_t active_generation_ = 1;
     std::uint64_t pending_skip_target_ = 0;
     bool pending_skip_ = false;
+    bool telemetry_enabled_ = false;
+    std::uint64_t last_avoided_logged_ = 0;
+    std::chrono::steady_clock::time_point telemetry_started_at_{};
+    std::chrono::steady_clock::time_point next_telemetry_{};
 };

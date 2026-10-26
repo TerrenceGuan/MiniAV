@@ -138,7 +138,7 @@ $repositoryRoot = Split-Path -Parent $PSScriptRoot
 if([string]::IsNullOrWhiteSpace($Executable))
 {
     $buildPath = Resolve-RepositoryPath -Path $BuildDir -RepositoryRoot $repositoryRoot
-    $executablePath = Join-Path $buildPath "miniav_gui_prototype.exe"
+    $executablePath = Join-Path $buildPath "MiniAV.exe"
 }
 else
 {

@@ -51,6 +51,48 @@ if(NOT video_result EQUAL 0)
     message(FATAL_ERROR "video-only generation failed: ${video_error}")
 endif()
 
+# A seekable multi-chunk HTTP fixture whose MP4 index is available at open.
+execute_process(
+    COMMAND
+    "${FFMPEG_EXECUTABLE}"
+    -hide_banner
+    -loglevel error
+    -y
+    -f lavfi
+    -i "testsrc2=size=1280x720:rate=30:duration=10"
+    -c:v mpeg4
+    -b:v 2500k
+    -pix_fmt yuv420p
+    -movflags +faststart
+    "${OUTPUT_DIR}/video-only-10s.mp4"
+    RESULT_VARIABLE long_video_result
+    ERROR_VARIABLE long_video_error
+    TIMEOUT 20
+)
+
+if(NOT long_video_result EQUAL 0)
+    message(FATAL_ERROR "10-second video generation failed: ${long_video_error}")
+endif()
+
+# Keep a second layout with the MP4 index at EOF for interrupting FFmpeg open.
+execute_process(
+    COMMAND
+    "${FFMPEG_EXECUTABLE}"
+    -hide_banner
+    -loglevel error
+    -y
+    -i "${OUTPUT_DIR}/video-only-10s.mp4"
+    -c copy
+    "${OUTPUT_DIR}/video-only-10s-tail.mp4"
+    RESULT_VARIABLE tail_video_result
+    ERROR_VARIABLE tail_video_error
+    TIMEOUT 20
+)
+
+if(NOT tail_video_result EQUAL 0)
+    message(FATAL_ERROR "tail-index video generation failed: ${tail_video_error}")
+endif()
+
 # Keep the MP4 container readable while corrupting compressed H.264 payload.
 # This exercises a runtime decoder error instead of merely another open error.
 execute_process(

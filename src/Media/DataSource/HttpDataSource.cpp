@@ -1,5 +1,7 @@
 #include "Media/DataSource/HttpDataSource.h"
+#include "Common/Logger.h"
 
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
@@ -36,6 +38,9 @@ DataSourceOperationResult HttpDataSource::open(const std::string& locator) {
         return {DataSourceOperationStatus::Error,
                 std::make_error_code(std::errc::operation_not_permitted)};
     if (scheduler_.open(locator)) {
+        telemetry_enabled_ = std::getenv("MINIAV_HTTP_TELEMETRY") != nullptr;
+        telemetry_started_at_ = std::chrono::steady_clock::now();
+        next_telemetry_ = telemetry_started_at_;
         logical_position_ = 0;
         active_generation_ = ring_.stats().generation;
         pending_skip_ = false;
@@ -72,6 +77,29 @@ DataSourceReadResult HttpDataSource::read(std::uint8_t* destination, std::size_t
     if (result.status == ByteRingStatus::Data) {
         scheduler_.note_consumed(logical_position_, result.bytes_read);
         logical_position_ += result.bytes_read;
+        if (telemetry_enabled_) {
+            const auto stats = scheduler_.stats();
+            if (stats.avoided_download_bytes > last_avoided_logged_) {
+                last_avoided_logged_ = stats.avoided_download_bytes;
+                LOG_INFO("HTTP cache telemetry: hits=" +
+                         std::to_string(stats.cache_hit_seeks) +
+                         " avoided_requests=" + std::to_string(stats.avoided_requests) +
+                         " avoided_bytes=" + std::to_string(last_avoided_logged_));
+            }
+        }
+        if (telemetry_enabled_ && std::chrono::steady_clock::now() >= next_telemetry_) {
+            const auto ring = ring_.stats();
+            const auto chunks = scheduler_.stats();
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - telemetry_started_at_).count();
+            LOG_INFO("HTTP telemetry: elapsed_ms=" + std::to_string(elapsed_ms) +
+                     " resident=" + std::to_string(ring.resident_bytes) +
+                     " unread=" + std::to_string(ring.unread_bytes) +
+                     " reserved=" + std::to_string(chunks.reserved_body_bytes) +
+                     " requests=" + std::to_string(chunks.issued) +
+                     " retries=" + std::to_string(chunks.retry_attempts));
+            next_telemetry_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        }
         return {DataSourceReadStatus::Data, result.bytes_read, {}};
     }
     if (result.status == ByteRingStatus::Eof)
@@ -127,6 +155,14 @@ DataSourceOperationResult HttpDataSource::seek(std::int64_t offset, SeekOrigin o
     const auto snapshot = ring_.stats();
     pending_skip_ = snapshot.read < target;
     pending_skip_target_ = target;
+    if (telemetry_enabled_) {
+        const auto stats = scheduler_.stats();
+        LOG_INFO("HTTP seek telemetry: target=" + std::to_string(target) +
+                 " hit=" + std::to_string(result.cache_hit) +
+                 " hits=" + std::to_string(stats.cache_hit_seeks) +
+                 " requests=" + std::to_string(stats.issued) +
+                 " avoided_bytes=" + std::to_string(stats.avoided_download_bytes));
+    }
     return {DataSourceOperationStatus::Success, {}};
 }
 

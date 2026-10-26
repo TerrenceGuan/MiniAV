@@ -47,7 +47,7 @@ WorkerExitReason MediaPipeline::demux_worker()
 
         if(result == PacketReadResult::Error)
         {
-            report_error("Demux","Demux failed");
+            report_error("Demux", reader_.last_error_message());
 
             LOG_INFO("Demux thread finished");
 

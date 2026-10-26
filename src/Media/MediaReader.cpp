@@ -1,38 +1,126 @@
 #include "Media/MediaReader.h"
 #include "Ffmpeg/FfmpegError.h"
 #include "Media/MediaUtils.h"
+#include "Media/DataSource/FileDataSource.h"
+#include "Media/DataSource/HttpDataSource.h"
 #include "Common/Logger.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/error.h>
 #include <cstdint>
 #include <cmath>
+#include <memory>
+#include <limits>
+
+namespace {
+struct OperationDeadline {
+    explicit OperationDeadline(const std::shared_ptr<PlaybackIoInterrupt>& value)
+        : interrupt(value) { interrupt->begin_operation(); }
+    ~OperationDeadline() { interrupt->end_operation(); }
+    std::shared_ptr<PlaybackIoInterrupt> interrupt;
+};
+} // namespace
+
+MediaReader::MediaReader()
+    : io_interrupt_(std::make_shared<PlaybackIoInterrupt>()) {}
+
+MediaReader::~MediaReader() {
+    format_context_.reset();
+    avio_bridge_.reset();
+}
+
+void MediaReader::set_io_interrupt(std::shared_ptr<PlaybackIoInterrupt> interrupt) {
+    if (interrupt && !format_context_ && !avio_bridge_)
+        io_interrupt_ = std::move(interrupt);
+}
 
 bool MediaReader::open(const std::string& path)
 {
-    duration_seconds_.reset();  
-
-    AVFormatContext* ctx = nullptr;
-
-    LOG_INFO("MediaReader opening: "+ path);
-
-    // 打开媒体文件并让 FFmpeg 根据输入内容创建格式上下文。
-    int result = avformat_open_input( &ctx, path.c_str(), nullptr, nullptr);
-
-    if(result < 0)
-    {
-        LOG_ERROR("avformat_open_input failed" + ffmpeg_error(result));
+    format_context_.reset();
+    avio_bridge_.reset();
+    duration_seconds_.reset();
+    last_error_message_.clear();
+    last_av_result_ = 0;
+    last_raw_av_result_ = 0;
+    video_stream_index_ = -1;
+    audio_stream_index_ = -1;
+    if (path.empty() || io_interrupt_->interrupted()) {
+        if (io_interrupt_->interrupted())
+            last_av_result_ = AVERROR_EXIT;
+        last_error_message_ = path.empty() ? "Empty media path" : "Open cancelled";
         return false;
     }
-
-    format_context_.reset(ctx); //转移所有权，释放旧元素
-
-    // 读取容器中的流信息，例如编码格式、时基、分辨率等元数据。
+    std::shared_ptr<IDataSource> source;
+    if (path.rfind("http://", 0) == 0)
+        source = std::make_shared<HttpDataSource>();
+    else if (path.find("://") == std::string::npos)
+        source = std::make_shared<FileDataSource>();
+    else {
+        last_error_message_ = "Unsupported media URL scheme";
+        LOG_ERROR("Unsupported media URL scheme: " + path);
+        return false;
+    }
+    OperationDeadline deadline(io_interrupt_);
+    LOG_INFO("MediaReader opening: "+ path);
+    avio_bridge_ = std::make_unique<DataSourceAvioBridge>(std::move(source), io_interrupt_);
+    if (!avio_bridge_->open(path)) {
+        if (io_interrupt_->interrupted())
+            last_av_result_ = AVERROR_EXIT;
+        last_error_message_ = io_interrupt_->timed_out() ? "Media open timed out" :
+            io_interrupt_->interrupted() ? "Media open cancelled" :
+            avio_bridge_->diagnostic();
+        if (io_interrupt_->interrupted() && !io_interrupt_->timed_out())
+            LOG_INFO(last_error_message_);
+        else
+            LOG_ERROR("Data source open failed: " + last_error_message_);
+        avio_bridge_.reset();
+        return false;
+    }
+    AVFormatContext* ctx = avformat_alloc_context();
+    if (!ctx) {
+        last_error_message_ = "avformat_alloc_context failed";
+        LOG_ERROR("avformat_alloc_context failed");
+        avio_bridge_.reset();
+        return false;
+    }
+    ctx->pb = avio_bridge_->context();
+    ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    ctx->interrupt_callback.callback = &DataSourceAvioBridge::interrupt_callback;
+    ctx->interrupt_callback.opaque = io_interrupt_.get();
+    int result = avformat_open_input(&ctx, nullptr, nullptr, nullptr);
+    last_raw_av_result_ = result;
+    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT : result;
+    format_context_.reset(ctx);
+    if (result < 0) {
+        last_error_message_ = io_interrupt_->timed_out() ? "Media open timed out" :
+            io_interrupt_->interrupted() ? "Media open cancelled" :
+            "avformat_open_input: " + ffmpeg_error(result) + "; " +
+                avio_bridge_->diagnostic();
+        if (cancelled())
+            LOG_INFO(last_error_message_);
+        else
+            LOG_ERROR(last_error_message_);
+        format_context_.reset();
+        avio_bridge_.reset();
+        return false;
+    }
     result = avformat_find_stream_info( format_context_.get(), nullptr);
+    last_raw_av_result_ = result;
+    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT : result;
 
     if(result < 0)
     {
-        LOG_ERROR("avformat_find_stream_info failed" + ffmpeg_error(result));
+        last_error_message_ = io_interrupt_->timed_out() ? "Media open timed out" :
+            io_interrupt_->interrupted() ? "Media open cancelled" :
+            "avformat_find_stream_info: " + ffmpeg_error(result) + "; " +
+                avio_bridge_->diagnostic();
+        if (cancelled())
+            LOG_INFO(last_error_message_);
+        else
+            LOG_ERROR(last_error_message_);
+        format_context_.reset();
+        avio_bridge_.reset();
         return false;
     }
 
@@ -66,6 +154,15 @@ bool MediaReader::open(const std::string& path)
                 LOG_INFO("Audio stream index="+ std::to_string(i));
             }
         }
+    }
+
+    if (io_interrupt_->interrupted()) {
+        last_av_result_ = AVERROR_EXIT;
+        last_error_message_ = io_interrupt_->timed_out() ?
+            "Media open timed out" : "Media open cancelled";
+        format_context_.reset();
+        avio_bridge_.reset();
+        return false;
     }
 
     return true;
@@ -126,12 +223,25 @@ AVCodecParameters* MediaReader::get_audio_codec_parameters()
 void MediaReader::request_stop()
 {
     stop_requested_ = true;
+    io_interrupt_->request_stop();
 }
 
 void MediaReader::reset_stop()
 {
     stop_requested_ = false;
+    if (!format_context_ && !avio_bridge_ && io_interrupt_->interrupted())
+        io_interrupt_ = std::make_shared<PlaybackIoInterrupt>();
 }
+
+bool MediaReader::timed_out() const noexcept { return io_interrupt_->timed_out(); }
+bool MediaReader::cancelled() const noexcept {
+    return io_interrupt_->interrupted() && !io_interrupt_->timed_out();
+}
+const std::string& MediaReader::last_error_message() const noexcept {
+    return last_error_message_;
+}
+int MediaReader::last_av_result() const noexcept { return last_av_result_; }
+int MediaReader::last_raw_av_result() const noexcept { return last_raw_av_result_; }
 
 PacketReadResult MediaReader::read_one_packet(AVPacketPtr& packet)
 {
@@ -139,6 +249,7 @@ PacketReadResult MediaReader::read_one_packet(AVPacketPtr& packet)
 
     if(stop_requested_)
     {
+        last_av_result_ = AVERROR_EXIT;
         return PacketReadResult::Stopped;
     }
 
@@ -156,7 +267,17 @@ PacketReadResult MediaReader::read_one_packet(AVPacketPtr& packet)
         return PacketReadResult::Error;
     }
 
+    OperationDeadline deadline(io_interrupt_);
     const int ret = av_read_frame(format_context_.get(), packet.get());
+    last_raw_av_result_ = ret;
+    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT : ret;
+
+    if (io_interrupt_->interrupted() || ret == AVERROR_EXIT) {
+        if (io_interrupt_->timed_out())
+            last_error_message_ = "Media read timed out";
+        return io_interrupt_->timed_out() ? PacketReadResult::Error
+                                          : PacketReadResult::Stopped;
+    }
 
     if(ret == AVERROR_EOF)
     {
@@ -165,7 +286,10 @@ PacketReadResult MediaReader::read_one_packet(AVPacketPtr& packet)
 
     if(ret < 0)
     {
-        LOG_ERROR("av_read_frame failed: " + ffmpeg_error(ret));
+        last_error_message_ = io_interrupt_->timed_out() ? "Media read timed out" :
+            "av_read_frame: " + ffmpeg_error(ret) + "; " +
+                (avio_bridge_ ? avio_bridge_->diagnostic() : "no source");
+        LOG_ERROR(last_error_message_);
         return PacketReadResult::Error;
     }
 
@@ -185,14 +309,17 @@ bool MediaReader::seek_seconds(double seconds)
         return false;
     }
 
-    if(seconds < 0.0)
+    const long double scaled = static_cast<long double>(seconds) * AV_TIME_BASE;
+    if(!std::isfinite(seconds) || seconds < 0.0 ||
+       scaled > static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
     {
-        LOG_ERROR("MediaReader seek target is negative");
+        LOG_ERROR("MediaReader seek target is invalid");
         return false;
     }
 
-    const int64_t target_timestamp = static_cast<int64_t>(seconds * static_cast<double>(AV_TIME_BASE));
+    const int64_t target_timestamp = static_cast<int64_t>(scaled);
 
+    OperationDeadline deadline(io_interrupt_);
     const int ret = avformat_seek_file(
         format_context_.get(),
         -1,
@@ -200,10 +327,22 @@ bool MediaReader::seek_seconds(double seconds)
         target_timestamp,
         INT64_MAX,
         0);
+    last_raw_av_result_ = ret;
+    last_av_result_ = io_interrupt_->interrupted() ? AVERROR_EXIT : ret;
+
+    if (io_interrupt_->interrupted()) {
+        last_error_message_ = io_interrupt_->timed_out() ?
+            "Media seek timed out" : "Media seek cancelled";
+        if (io_interrupt_->timed_out())
+            LOG_ERROR(last_error_message_);
+        return false;
+    }
 
     if(ret < 0)
     {
-        LOG_ERROR("avformat_seek_file failed: " + ffmpeg_error(ret));
+        last_error_message_ = "avformat_seek_file: " + ffmpeg_error(ret) + "; " +
+            (avio_bridge_ ? avio_bridge_->diagnostic() : "no source");
+        LOG_ERROR(last_error_message_);
 
         return false;
     }

@@ -1,5 +1,6 @@
 #pragma once
 #include "Common/Status.h"
+#include "Media/DataSource/DataSourceAvioBridge.h"
 #include <string>
 #include "Ffmpeg/FfmpegWrapper.h"
 #include <atomic>
@@ -17,6 +18,10 @@ class MediaReader
 {
 public:
 
+    MediaReader();
+    ~MediaReader();
+    void set_io_interrupt(std::shared_ptr<PlaybackIoInterrupt> interrupt);
+
     bool open(const std::string& path);
 
     bool seek_seconds(double seconds);
@@ -24,6 +29,11 @@ public:
     void request_stop();
 
     void reset_stop();
+    bool timed_out() const noexcept;
+    bool cancelled() const noexcept;
+    const std::string& last_error_message() const noexcept;
+    int last_av_result() const noexcept;
+    int last_raw_av_result() const noexcept;
 
     std::optional<double> video_start_seconds() const;
 
@@ -40,6 +50,8 @@ public:
     PacketReadResult read_one_packet(AVPacketPtr& packet);
 
 private:
+    std::shared_ptr<PlaybackIoInterrupt> io_interrupt_;
+    std::unique_ptr<DataSourceAvioBridge> avio_bridge_;
     AVFormatContextPtr format_context_;
 
     int video_stream_index_ = -1;
@@ -51,5 +63,8 @@ private:
     AVRational audio_time_base_{0, 1};
 
     std::optional<double> duration_seconds_;
+    std::string last_error_message_;
+    int last_av_result_ = 0;
+    int last_raw_av_result_ = 0;
     
 };

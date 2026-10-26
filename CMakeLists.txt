@@ -163,6 +163,8 @@ set(
     src/Decoder/FfmpegDecoder.cpp
     src/Ffmpeg/FfmpegError.cpp
     src/Media/DataSource/FileDataSource.cpp
+    src/Media/DataSource/DataSourceAvioBridge.cpp
+    src/Media/DataSource/PlaybackIoInterrupt.cpp
     src/Media/DataSource/ByteRingBuffer.cpp
     src/Media/DataSource/ChunkIndex.cpp
     src/Media/DataSource/HttpChunkScheduler.cpp
@@ -361,6 +363,20 @@ if(BUILD_TESTING)
     target_link_libraries(http_seek_loopback_test PRIVATE miniav_core ws2_32)
     miniav_enable_warnings(http_seek_loopback_test)
     miniav_register_test(http_seek_loopback http_seek_loopback_test unit 30)
+    add_executable(avio_http_media_test src/Tests/AvioHttpMediaTest.cpp
+                   src/Tests/Support/LoopbackHttpServer.cpp)
+    target_link_libraries(avio_http_media_test PRIVATE miniav_core ws2_32 psapi)
+    miniav_enable_warnings(avio_http_media_test)
+    add_test(NAME avio_http_media COMMAND avio_http_media_test
+             "${CMAKE_CURRENT_BINARY_DIR}/generated-media/video-only-10s.mp4"
+             "${CMAKE_CURRENT_BINARY_DIR}/generated-media/video-only-10s-tail.mp4")
+    set_tests_properties(avio_http_media PROPERTIES FIXTURES_REQUIRED generated_media
+                         LABELS "integration" TIMEOUT 60)
+    miniav_configure_test_runtime(avio_http_media)
+    add_executable(stage08_long_playback_test EXCLUDE_FROM_ALL src/Tests/Stage08LongPlayback.cpp
+                   src/Tests/Support/LoopbackHttpServer.cpp)
+    target_link_libraries(stage08_long_playback_test PRIVATE miniav_core ws2_32)
+    miniav_enable_warnings(stage08_long_playback_test)
       miniav_add_test(http_retry http_retry_test src/Tests/HttpRetryTest.cpp unit 30)
       add_executable(http_retry_loopback_test src/Tests/HttpRetryLoopbackTest.cpp
                      src/Tests/Support/LoopbackHttpServer.cpp)

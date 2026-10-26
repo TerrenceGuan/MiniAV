@@ -43,7 +43,7 @@ if($Cycles -eq 0 -and $IdleMilliseconds -eq 0)
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $buildPath = [System.IO.Path]::GetFullPath(
     (Join-Path $repositoryRoot $BuildDir))
-$executable = Join-Path $buildPath "miniav_gui_prototype.exe"
+$executable = Join-Path $buildPath "MiniAV.exe"
 
 if(-not (Test-Path -LiteralPath $executable -PathType Leaf))
 {
@@ -54,12 +54,23 @@ $mediaPath = ""
 
 if($Cycles -gt 0)
 {
-    $mediaPath = [System.IO.Path]::GetFullPath(
-        (Join-Path $repositoryRoot $Media))
-
-    if(-not (Test-Path -LiteralPath $mediaPath -PathType Leaf))
+    if($Media.StartsWith('http://', [System.StringComparison]::Ordinal))
     {
-        throw "Media file not found: $mediaPath"
+        $mediaPath = $Media
+    }
+    elseif($Media.Contains('://'))
+    {
+        throw "Only http:// URLs or local media paths are supported: $Media"
+    }
+    else
+    {
+        $mediaPath = [System.IO.Path]::GetFullPath(
+            (Join-Path $repositoryRoot $Media))
+
+        if(-not (Test-Path -LiteralPath $mediaPath -PathType Leaf))
+        {
+            throw "Media file not found: $mediaPath"
+        }
     }
 }
 
@@ -121,6 +132,7 @@ try
         -ArgumentList $arguments `
         -RedirectStandardOutput $stdoutPath `
         -RedirectStandardError $stderrPath `
+        -WindowStyle Hidden `
         -PassThru
 
     $samples = [System.Collections.Generic.List[object]]::new()

@@ -492,6 +492,7 @@ int main(int argc, char* argv[])
 
     const auto diagnostic_started_at = std::chrono::steady_clock::now();
     auto diagnostic_play_started_at = diagnostic_started_at;
+    auto diagnostic_last_stop_submitted_at = diagnostic_started_at;
     auto diagnostic_last_volume_update = diagnostic_started_at;
     auto diagnostic_deadline = diagnostic_started_at;
 
@@ -750,6 +751,8 @@ int main(int argc, char* argv[])
                         break;
                     }
 
+                    diagnostic_last_stop_submitted_at = std::chrono::steady_clock::now();
+
                     waiting_for_new_session = true;
                     clear_video_texture();
                     diagnostic_deadline = now + std::chrono::seconds(15);
@@ -880,7 +883,7 @@ int main(int argc, char* argv[])
             }
         }
 
-        if(ImGui::Button("Open File"))
+        if(ImGui::Button("Open"))
         {
             PlayerCommand command;
             command.type = PlayerCommandType::Open;
@@ -1262,6 +1265,11 @@ int main(int argc, char* argv[])
             << std::chrono::duration<double>(
                    std::chrono::steady_clock::now() -
                    diagnostic_started_at).count()
+            << " stopToExitMs="
+            << (diagnostics.cycles > 0
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - diagnostic_last_stop_submitted_at).count()
+                : 0)
             << " exitCode="
             << diagnostic_exit_code
             << '\n';

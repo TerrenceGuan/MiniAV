@@ -79,6 +79,7 @@ public:
     ~MediaPipeline();
 
     bool start(const std::string& filename);
+    void set_io_interrupt(std::shared_ptr<PlaybackIoInterrupt> interrupt);
 
     bool wait();
     bool stop();

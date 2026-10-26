@@ -93,6 +93,11 @@ MediaPipeline::~MediaPipeline()
     }
 }
 
+void MediaPipeline::set_io_interrupt(std::shared_ptr<PlaybackIoInterrupt> interrupt)
+{
+    reader_.set_io_interrupt(std::move(interrupt));
+}
+
 bool MediaPipeline::start(const std::string& filename)
 {
     if(state() != PlayerState::Idle)
@@ -106,7 +111,10 @@ bool MediaPipeline::start(const std::string& filename)
 
     if(!reader_.open(filename))
     {
-        return fail_start("failed to open media: " + filename);
+        if (reader_.cancelled())
+            return false;
+        return fail_start("failed to open media: " + filename +
+                          "; " + reader_.last_error_message());
     }
 
     const int video_stream_index = reader_.get_video_stream_index();

@@ -8,7 +8,7 @@ MiniAV 是一个用 C++17、FFmpeg API、SDL2 和 Dear ImGui 编写的 Windows
 
 ## 功能
 
-- 图形界面选择并打开本地媒体文件，支持中文、空格和 Unicode 路径；
+- 图形界面打开本地媒体文件或静态 HTTP/1.1 Range 视频 URL；本地路径支持中文、空格和 Unicode；
 - 播放、暂停、恢复、停止和拖动进度条跳转；
 - 运行时音量调节；
 - 视频画面、播放状态、时长、分辨率、采样率和编码信息显示；
@@ -22,7 +22,11 @@ MiniAV 是一个用 C++17、FFmpeg API、SDL2 和 Dear ImGui 编写的 Windows
 
 1. 下载 `MiniAV-0.1.0-windows-x64.zip` 并完整解压。
 2. 双击 `MiniAV.exe`。
-3. 点击 **Browse** 选择媒体文件，再点击 **Open File**。
+3. 点击 **Browse** 选择本地媒体，或在输入框粘贴 `http://` 视频 URL，然后点击 **Open**。
+
+HTTP 视频须由服务器提供有效的 Range 响应。网络读取经 WinHTTP 和固定容量缓冲进入
+自定义 FFmpeg AVIO；本地文件也经同一 AVIO 接口读取。当前不支持 `https://`、
+HLS/DASH、直播或在播放时替换内容的资源。播放器的 Stop 可以取消等待中的网络请求。
 
 ZIP 已包含 MiniAV、SDL2、LGPL-only FFmpeg 共享库、GCC 运行库、许可证材料
 和演示素材 `BeatTest.mp4`，目标机器不需要安装 MSYS2、编译器或 FFmpeg。
@@ -88,10 +92,11 @@ artifacts/MiniAV-0.1.0-windows-x64.zip
 ./tools/Verify.ps1 -Configuration Release
 ```
 
-当前注册 19 个 CTest 入口，其中 18 个验证入口、1 个媒体夹具入口。测试覆盖队列契约
+CTest 覆盖队列契约
 与背压、播放器状态、控制器、SDL 音频设备时钟、音视频同步、Seek、单流与损坏媒体、
 GUI 视频帧交接、音量、并发关闭、错误恢复、正常 EOF、CLI 行为以及 Windows Unicode
-路径转换。GitHub Actions 在 Windows UCRT64 环境中自动配置、构建并运行 CTest。
+路径转换，并包含 WinHTTP Range、重试、取消、网络 seek 与 AVIO 播放验证。
+GitHub Actions 在 Windows UCRT64 环境中自动配置、构建并运行 CTest。
 
 公开上传前的仓库检查：
 
@@ -105,7 +110,9 @@ GUI 视频帧交接、音量、并发关闭、错误恢复、正常 EOF、CLI �
 flowchart LR
     GUI[Dear ImGui GUI] --> Controller[AsyncPlayerController]
     Controller --> Pipeline[MediaPipeline]
-    Pipeline --> Demux[FFmpeg Demux]
+    Pipeline --> Source[File / WinHTTP Range 数据源]
+    Source --> AVIO[自定义 FFmpeg AVIO]
+    AVIO --> Demux[FFmpeg Demux]
     Demux --> APQ[Audio Packet Queue]
     Demux --> VPQ[Video Packet Queue]
     APQ --> ADec[Audio Decode + Resample]
@@ -135,7 +142,7 @@ flowchart LR
 
 ## 当前限制
 
-- 只播放本地文件，不支持网络流、直播或 WebRTC；
+- HTTP 仅支持静态、提供 Range 的 `http://` 资源；不支持 HTTPS、直播或 WebRTC；
 - 不渲染字幕，也不提供音轨/字幕轨选择；
 - 使用软件解码，没有硬件解码；
 - 没有播放列表、倍速、全屏快捷键和拖放打开；

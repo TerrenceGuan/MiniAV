@@ -51,6 +51,7 @@ bool AsyncPlayerController::submit(PlayerCommand command)
         return false;
     }
 
+    std::shared_ptr<PlaybackIoInterrupt> interrupt;
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -86,6 +87,8 @@ bool AsyncPlayerController::submit(PlayerCommand command)
         if(type == PlayerCommandType::Stop)
         {
             // 取消尚未执行的旧命令。
+            stop_pending_ = true;
+            interrupt = active_io_interrupt_;
             commands_.clear();
             commands_.push_back(std::move(queued));
         }
@@ -107,6 +110,8 @@ bool AsyncPlayerController::submit(PlayerCommand command)
         ++next_command_id_;
     }
 
+    if(interrupt)
+        interrupt->request_stop();
     cv_.notify_one();
     return true;
 }
@@ -127,6 +132,7 @@ AsyncPlayerStatus AsyncPlayerController::status() const
 
 void AsyncPlayerController::request_close()
 {
+    std::shared_ptr<PlaybackIoInterrupt> interrupt;
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -136,6 +142,7 @@ void AsyncPlayerController::request_close()
         }
 
         close_requested_ = true;
+        interrupt = active_io_interrupt_;
         commands_.clear();
 
         if(latest_command_.phase == CommandPhase::Queued)
@@ -145,6 +152,8 @@ void AsyncPlayerController::request_close()
         }
     }
 
+    if(interrupt)
+        interrupt->request_stop();
     cv_.notify_one();
 }
 
@@ -229,6 +238,16 @@ bool AsyncPlayerController::open_pipeline(const std::string& filename)
         pipeline_.reset();
     }
 
+    auto interrupt = std::make_shared<PlaybackIoInterrupt>();
+    bool cancel_before_open = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        active_io_interrupt_ = interrupt;
+        cancel_before_open = close_requested_ || stop_pending_;
+    }
+    if(cancel_before_open)
+        interrupt->request_stop();
+
     if(!pipeline_factory_)
     {
         last_error_ = "Pipeline factory is not configured";
@@ -243,6 +262,8 @@ bool AsyncPlayerController::open_pipeline(const std::string& filename)
         return false;
     }
 
+    next->set_io_interrupt(interrupt);
+
     if(!next->set_volume(volume_))
     {
         last_error_ = "Failed to apply saved volume";
@@ -253,6 +274,10 @@ bool AsyncPlayerController::open_pipeline(const std::string& filename)
 
     if(!next->start(filename))
     {
+        if(interrupt->interrupted() && !interrupt->timed_out()) {
+            last_error_.clear();
+            return false;
+        }
         last_error_ = next->error_message();
 
         if(last_error_.empty())
@@ -285,6 +310,14 @@ bool AsyncPlayerController::execute_command(const PlayerCommand& command)
         return pipeline_ && pipeline_->seek(command.seconds);
 
     case PlayerCommandType::Stop:
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_pending_ = false;
+        }
+        if (!pipeline_) {
+            last_error_.clear();
+            return true;
+        }
         return stop_pipeline();
 
     case PlayerCommandType::SetVolume:
