@@ -24,15 +24,13 @@ MiniAV 是一个用 C++17、FFmpeg API、SDL2 和 Dear ImGui 编写的 Windows
 2. 双击 `MiniAV.exe`。
 3. 点击 **Browse** 选择本地媒体，再点击包中对应的打开按钮。
 
-仓库现有 `0.1.0` ZIP 生成于网络功能加入之前，不能用于验证本页所述的新网络能力。
-网络演示请使用当前源码构建出的 `MiniAV.exe`；本轮没有重新生成网络版便携包。
+`0.1.0` 便携版提供本地播放能力。网络点播请使用当前源码构建出的 `MiniAV.exe`。
 
 HTTP 视频须由服务器提供有效的 Range 响应。网络读取经 WinHTTP 和固定容量缓冲进入
 自定义 FFmpeg AVIO；本地文件也经同一 AVIO 接口读取。当前不支持 `https://`、
 HLS/DASH、直播或在播放时替换内容的资源。播放器的 Stop 可以取消等待中的网络请求。
 
-网络资源要求、逐步演示、参数、排错及实测边界见
-[网络点播使用与能力边界说明书](docs/NETWORK_GUIDE.md)。网络数据只缓存于内存，不保存为下载文件。
+网络数据只缓存于内存，不保存为下载文件。
 
 ZIP 已包含 MiniAV、SDL2、LGPL-only FFmpeg 共享库、GCC 运行库、许可证材料
 和演示素材 `BeatTest.mp4`，目标机器不需要安装 MSYS2、编译器或 FFmpeg。

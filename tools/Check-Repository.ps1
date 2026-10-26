@@ -14,6 +14,8 @@ $secretPattern =
     '(?i)(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*["''][^"'']{8,}'
 $absolutePathPattern =
     '(?i)([A-Z]:\\Users\\[^\\\s]+|/home/[^/\s]+|/Users/[^/\s]+)'
+$privateDocumentPattern =
+    '(?i)(NETWORK_GUIDE|说明书|交接文档|阶段完成记录|任务书|复习方案|面试准备)'
 $largeFileLimits = @{
     "samples/BeatTest.mp4" = 60MB
 }
@@ -33,6 +35,12 @@ foreach($relativePath in $trackedFiles)
     }
 
     $file = Get-Item -LiteralPath $fullPath
+
+    if($file.Extension -in @(".md", ".txt", ".rst", ".pdf", ".docx") -and
+       $file.BaseName -match $privateDocumentPattern)
+    {
+        $failures.Add("Private project document must live outside this repository: $relativePath")
+    }
 
     $sizeLimit = 20MB
 
