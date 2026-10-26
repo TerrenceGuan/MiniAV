@@ -536,6 +536,74 @@ bool configurable_capacity_and_large_offsets() {
 
 } // 匿名命名空间
 
+bool seek_preserves_window_and_invalidates_old_generation() {
+    ByteRingBuffer ring({12, 8, 4});
+    if (put(ring, 1, 0, "abcd") != ByteRingStatus::Ok ||
+        put(ring, 1, 4, "efgh") != ByteRingStatus::Ok)
+        return false;
+    const auto hit = ring.reposition_if_resident(4, 7, 5);
+    if (hit.status != ByteRingStatus::Ok || hit.generation != 2 ||
+        ring.commit(1, 8, reinterpret_cast<const std::uint8_t*>("ijkl"), 4) !=
+            ByteRingStatus::Stale)
+        return false;
+    std::array<std::uint8_t, 3> output{};
+    const auto read = ring.read(2, output.data(), output.size());
+    if (read.status != ByteRingStatus::Data || read.bytes_read != 3 ||
+        std::string(output.begin(), output.end()) != "fgh")
+        return false;
+    if (put(ring, 2, 8, "ijkl") != ByteRingStatus::Ok ||
+        ring.reposition_if_resident(0, 3, 1).status != ByteRingStatus::Ok)
+        return false;
+    std::array<std::uint8_t, 4> consumed{};
+    if (ring.read(3, consumed.data(), consumed.size()).bytes_read != 4 ||
+        std::string(consumed.begin(), consumed.end()) != "bcde")
+        return false;
+    if (put(ring, 3, 12, "mnop") != ByteRingStatus::Ok ||
+        ring.reposition_if_resident(0, 3, 1).status != ByteRingStatus::InvalidOffset ||
+        ring.stats().peak_resident_bytes > 12)
+        return false;
+    const auto eof = ring.reposition_at_end(16);
+    return eof.status == ByteRingStatus::Ok && eof.generation == 4 &&
+           ring.finish(eof.generation) == ByteRingStatus::Ok &&
+           ring.read(eof.generation, output.data(), 1).status == ByteRingStatus::Eof;
+}
+
+bool seek_skip_waits_and_wakes() {
+    ByteRingBuffer ring({8, 6, 2});
+    const auto start = ring.reset(100);
+    std::atomic<ByteRingStatus> outcome{ByteRingStatus::InvalidArgument};
+    std::thread waiting([&] { outcome.store(ring.skip_to(start.generation, 102)); });
+    if (!await_waiter(ring, &ByteRingBufferStats::read_waiters)) {
+        ring.cancel(); waiting.join(); return false;
+    }
+    if (put(ring, start.generation, 100, "abcd") != ByteRingStatus::Ok) {
+        ring.cancel(); waiting.join(); return false;
+    }
+    waiting.join();
+    std::array<std::uint8_t, 2> output{};
+    if (outcome != ByteRingStatus::Ok ||
+        ring.read(start.generation, output.data(), 2).bytes_read != 2 ||
+        std::string(output.begin(), output.end()) != "cd")
+        return false;
+    const auto second = ring.reset(200);
+    std::thread stale([&] { outcome.store(ring.skip_to(second.generation, 202)); });
+    if (!await_waiter(ring, &ByteRingBufferStats::read_waiters)) {
+        ring.cancel(); stale.join(); return false;
+    }
+    ring.reset(300);
+    stale.join();
+    if (outcome != ByteRingStatus::Stale)
+        return false;
+    const auto third = ring.stats().generation;
+    std::thread failed([&] { outcome.store(ring.skip_to(third, 302)); });
+    if (!await_waiter(ring, &ByteRingBufferStats::read_waiters)) {
+        ring.cancel(); failed.join(); return false;
+    }
+    ring.fail(third, std::make_error_code(std::errc::io_error));
+    failed.join();
+    return outcome == ByteRingStatus::Error;
+}
+
 int main() {
     const miniav::test::TestCase tests[] = {
         {"invalid configuration and defaults", invalid_config_and_defaults},
@@ -550,6 +618,8 @@ int main() {
         {"commit wakes obsolete offset writers", commit_wakes_stale_offset_writers},
         {"finish and error wake every wait type", finish_and_error_wake_waiters},
         {"configurable capacity and large offsets", configurable_capacity_and_large_offsets},
+        {"seek preserves window and invalidates generation", seek_preserves_window_and_invalidates_old_generation},
+        {"seek skip waits and wakes", seek_skip_waits_and_wakes},
     };
     return miniav::test::run_test_cases("byte_ring_buffer", tests);
 }

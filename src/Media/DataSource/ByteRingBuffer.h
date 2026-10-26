@@ -83,6 +83,13 @@ class ByteRingBuffer {
     ByteRingStatus fail(std::uint64_t generation, std::error_code error);
     // 清空窗口并开启新代次；已取消对象不能重置。
     ByteRingResetResult reset(std::uint64_t new_offset);
+    // 整个必需片仍驻留时保留窗口、移动读游标并开启新代次。
+    ByteRingResetResult reposition_if_resident(std::uint64_t first, std::uint64_t last,
+                                               std::uint64_t target);
+    // 文件末尾仍为窗口末尾时保留历史并开启新代次。
+    ByteRingResetResult reposition_at_end(std::uint64_t offset);
+    // 等目标字节进入连续窗口后跳过其前缀；失败和取消会真实唤醒。
+    ByteRingStatus skip_to(std::uint64_t generation, std::uint64_t target);
     // 终止对象并唤醒所有等待者。
     void cancel() noexcept;
     ByteRingBufferStats stats() const noexcept;

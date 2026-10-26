@@ -5,6 +5,7 @@
 #include <climits>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <windows.h>
 #include <winhttp.h>
@@ -109,15 +110,18 @@ std::chrono::milliseconds HttpChunkScheduler::retry_delay(std::size_t failed_att
     return delay;
 }
 
-bool HttpChunkScheduler::wait_backoff(State expected, std::size_t failed_attempt) {
+bool HttpChunkScheduler::wait_backoff(State expected, std::size_t failed_attempt,
+                                      std::uint64_t epoch) {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (state_ != expected)
+    if (state_ != expected || epoch_ != epoch)
         return false;
     const auto deadline = std::chrono::steady_clock::now() + retry_delay(failed_attempt);
     ++stats_.retry_waiters;
-    changed_.wait_until(lock, deadline, [this, expected] { return state_ != expected; });
+    changed_.wait_until(lock, deadline, [this, expected, epoch] {
+        return state_ != expected || epoch_ != epoch;
+    });
     --stats_.retry_waiters;
-    return state_ == expected;
+    return state_ == expected && epoch_ == epoch;
 }
 
 HttpChunkScheduler::AttemptDisposition
@@ -165,8 +169,8 @@ bool HttpChunkScheduler::open(const std::string& url) {
         } else {
             for (std::size_t i = 0; i < config_.download_workers; ++i) {
                 auto client = backend_factory_ ?
-                    std::make_unique<HttpRangeClient>(backend_factory_) :
-                    std::make_unique<HttpRangeClient>();
+                    std::make_shared<HttpRangeClient>(backend_factory_) :
+                    std::make_shared<HttpRangeClient>();
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (state_ == State::Cancelled)
                     break;
@@ -224,11 +228,11 @@ bool HttpChunkScheduler::open(const std::string& url) {
                     if (request_succeeded)
                         break;
                     if (disposition == AttemptDisposition::Terminal) {
-                        signal_failure(attempt_failure, no_client);
+                        signal_failure(attempt_failure, no_client, generation_);
                         break;
                     }
                     if (disposition != AttemptDisposition::Retry ||
-                        !wait_backoff(State::Opening, attempt))
+                        !wait_backoff(State::Opening, attempt, epoch_))
                         break;
                 }
                 if (!request_succeeded) {
@@ -312,7 +316,12 @@ bool HttpChunkScheduler::open(const std::string& url) {
                     for (std::size_t i = 0; i < config_.download_workers; ++i) {
                         if (state_ != State::Active)
                             break;
-                        workers_.emplace_back(launcher_([this, i] { worker(i); }));
+                        const auto client = clients_[i];
+                        const auto epoch = epoch_;
+                        const auto generation = generation_;
+                        workers_.emplace_back(launcher_([this, i, epoch, generation, client] {
+                            worker(i, epoch, generation, client);
+                        }));
                     }
                 } else {
                     state_ = State::Finished;
@@ -339,6 +348,173 @@ bool HttpChunkScheduler::open(const std::string& url) {
     if (!success)
         join_after_failure();
     return success;
+}
+
+HttpSeekResult HttpChunkScheduler::seek_to(std::uint64_t target) {
+    // 仅外部普通调用线程可进入；Cancel 仍可先发布终态，再等待此锁。
+    std::unique_lock<std::mutex> lifecycle(lifecycle_mutex_);
+    std::array<std::shared_ptr<HttpRangeClient>, 8> old_clients{};
+    std::size_t old_count = 0;
+    ByteRingResetResult moved;
+    bool cache_hit = false;
+    std::uint64_t epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ == State::Cancelled)
+            return {HttpSeekStatus::Cancelled, {}, generation_, false};
+        if (state_ == State::Failed)
+            return {HttpSeekStatus::Error, failure_code(failure_), generation_, false};
+        if (!opened_)
+            return {HttpSeekStatus::Error,
+                    std::make_error_code(std::errc::bad_file_descriptor), generation_, false};
+        if (target > total_)
+            return {HttpSeekStatus::Error,
+                    std::make_error_code(std::errc::result_out_of_range), generation_, false};
+        if (epoch_ == std::numeric_limits<std::uint64_t>::max())
+            return {HttpSeekStatus::Error,
+                    std::make_error_code(std::errc::value_too_large), generation_, false};
+        state_ = State::Seeking;
+        epoch = ++epoch_;
+        const auto snapshot = ring_.stats();
+        if (target == total_) {
+            if (snapshot.end == total_)
+                moved = ring_.reposition_at_end(total_);
+            if (moved.status != ByteRingStatus::Ok)
+                moved = ring_.reset(total_);
+        } else {
+            const auto number = target / config_.chunk_bytes;
+            const auto range = index_->range(number);
+            if (index_->fully_resident(number, snapshot.generation,
+                                       snapshot.base, snapshot.end)) {
+                moved = ring_.reposition_if_resident(range.first, range.last, target);
+                cache_hit = moved.status == ByteRingStatus::Ok;
+            }
+            if (!cache_hit)
+                moved = ring_.reset(range.first);
+        }
+        if (moved.status == ByteRingStatus::Ok)
+            generation_ = moved.generation;
+        old_count = clients_.size();
+        for (std::size_t i = 0; i < old_count; ++i)
+            old_clients[i] = clients_[i];
+    }
+    changed_.notify_all();
+    if (moved.status != ByteRingStatus::Ok) {
+        publish_failure({HttpRangeError::TransportError, 0, {}, 0, 0, 0, 0,
+                         HttpTerminalReason::Internal}, no_client, epoch, generation_);
+        for (auto& old_worker : workers_)
+            if (old_worker.joinable())
+                old_worker.join();
+        workers_.clear();
+        clear_slots();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Cancelled)
+                return {HttpSeekStatus::Cancelled, {}, generation_, false};
+        }
+        return {HttpSeekStatus::Error, std::make_error_code(std::errc::io_error),
+                generation_, false};
+    }
+    for (std::size_t i = 0; i < old_count; ++i)
+        old_clients[i]->cancel();
+    for (auto& old_worker : workers_)
+        if (old_worker.joinable())
+            old_worker.join();
+    workers_.clear();
+    clear_slots();
+
+    try {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Cancelled)
+                return {HttpSeekStatus::Cancelled, {}, generation_, false};
+        }
+        auto next_index = std::make_unique<ChunkIndex>(total_, config_.chunk_bytes,
+            config_.ring.capacity, config_.download_workers,
+            config_.max_index_entries, moved.generation);
+        const auto snapshot = ring_.stats();
+        std::uint64_t next = target == total_ ? next_index->count() :
+                             target / config_.chunk_bytes;
+        if (cache_hit || (target == total_ && snapshot.end == total_ &&
+                          snapshot.base < snapshot.end)) {
+            for (std::uint64_t number = snapshot.base / config_.chunk_bytes;
+                 number < next_index->count(); ++number) {
+                const auto range = next_index->range(number);
+                if (range.first >= snapshot.end)
+                    break;
+                if (range.first < snapshot.base || range.last >= snapshot.end)
+                    continue;
+                if (!next_index->claim(number) ||
+                    !next_index->transition(number, ChunkState::Downloading, ChunkState::Ready) ||
+                    !next_index->transition(number, ChunkState::Ready, ChunkState::Committing) ||
+                    !next_index->transition(number, ChunkState::Committing, ChunkState::Committed))
+                    throw std::runtime_error("cached chunk seed failed");
+            }
+            if (cache_hit)
+                next = snapshot.end == total_ ? next_index->count() :
+                       snapshot.end / config_.chunk_bytes;
+        }
+        std::vector<std::shared_ptr<HttpRangeClient>> new_clients;
+        if (next < next_index->count()) {
+            new_clients.reserve(config_.download_workers);
+            for (std::size_t i = 0; i < config_.download_workers; ++i)
+                new_clients.push_back(backend_factory_ ?
+                    std::make_shared<HttpRangeClient>(backend_factory_) :
+                    std::make_shared<HttpRangeClient>());
+        }
+        bool at_end = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Cancelled)
+                return {HttpSeekStatus::Cancelled, {}, generation_, false};
+            index_ = std::move(next_index);
+            clients_ = std::move(new_clients);
+            next_issue_ = next_commit_ = next;
+            stats_.next_commit = next;
+            stats_.entry_limit = index_->entry_limit();
+            stats_.entries_peak = std::max(stats_.entries_peak, index_->peak_entries());
+            cached_begin_ = cache_hit ? target / config_.chunk_bytes : 0;
+            cached_end_ = cache_hit ? next : 0;
+            next_cached_count_ = cached_begin_;
+            commit_owner_ = false;
+            at_end = next == index_->count();
+            state_ = at_end ? State::Finished : State::Active;
+            if (!at_end) {
+                for (std::size_t i = 0; i < clients_.size(); ++i) {
+                    const auto client = clients_[i];
+                    const auto generation = moved.generation;
+                    workers_.emplace_back(launcher_([this, i, epoch, generation, client] {
+                        worker(i, epoch, generation, client);
+                    }));
+                }
+            }
+        }
+        if (at_end)
+            ring_.finish(moved.generation);
+        changed_.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Cancelled)
+                return {HttpSeekStatus::Cancelled, {}, moved.generation, false};
+            // 请求由新 worker 异步执行：调度已完成即是成功，网络错误由 read 报告。
+            ++stats_.seeks;
+            if (cache_hit)
+                ++stats_.cache_hit_seeks;
+        }
+        return {HttpSeekStatus::Success, {}, moved.generation, cache_hit};
+    } catch (...) {
+        publish_failure({HttpRangeError::TransportError, 0, {}, 0, 0, 0, 0,
+                         HttpTerminalReason::Internal}, no_client, epoch, moved.generation);
+        for (auto& launched : workers_)
+            if (launched.joinable())
+                launched.join();
+        workers_.clear();
+        clear_slots();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ == State::Cancelled)
+            return {HttpSeekStatus::Cancelled, {}, moved.generation, false};
+        return {HttpSeekStatus::Error, failure_code(failure_), moved.generation, false};
+    }
 }
 
 void HttpChunkScheduler::update_peaks() noexcept {
@@ -377,18 +553,21 @@ void HttpChunkScheduler::clear_slots() noexcept {
     stats_.active_gets = 0;
 }
 
-void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
+void HttpChunkScheduler::worker(std::size_t client_index, std::uint64_t epoch,
+                                std::uint64_t generation,
+                                std::shared_ptr<HttpRangeClient> client) noexcept {
     try {
         for (;;) {
-            drain_ready();
-            const auto permit = ring_.wait_for_production(generation_);
+            drain_ready(epoch, generation);
+            const auto permit = ring_.wait_for_production(generation);
             if (permit != ByteRingStatus::Ok)
                 return;
             ChunkRange range;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 const auto can_continue = [&] {
-                    return state_ != State::Active || next_issue_ == index_->count() ||
+                    return state_ != State::Active || epoch_ != epoch ||
+                           next_issue_ == index_->count() ||
                            stats_.slots_in_use < config_.download_workers;
                 };
                 if (!can_continue()) {
@@ -396,7 +575,8 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
                     changed_.wait(lock, can_continue);
                     --stats_.credit_waiters;
                 }
-                if (state_ != State::Active || next_issue_ == index_->count())
+                if (state_ != State::Active || epoch_ != epoch ||
+                    next_issue_ == index_->count())
                     return;
                 // 许可不占容量，发放点重新核对水位。
                 if (ring_.stats().production_paused)
@@ -425,7 +605,7 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
             for (std::size_t attempt = 1; ; ++attempt) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (state_ != State::Active)
+                    if (state_ != State::Active || epoch_ != epoch)
                         return;
                     ++stats_.active_gets;
                     ++stats_.issued;
@@ -433,14 +613,14 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
                         ++stats_.retry_attempts;
                     update_peaks();
                 }
-                auto result = clients_[client_index]->get(request);
+                auto result = client->get(request);
                 AttemptDisposition disposition = AttemptDisposition::Aborted;
                 HttpChunkFailure request_failure;
                 bool accepted = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     --stats_.active_gets;
-                    if (state_ != State::Active)
+                    if (state_ != State::Active || epoch_ != epoch)
                         return;
                     if (result.error == HttpRangeError::None &&
                         (result.response.total_size != total_ ||
@@ -474,23 +654,25 @@ void HttpChunkScheduler::worker(std::size_t client_index) noexcept {
                 if (accepted)
                     break;
                 if (disposition == AttemptDisposition::Terminal) {
-                    signal_failure(request_failure, client_index);
+                    signal_failure(request_failure, client_index, generation);
                     return;
                 }
                 if (disposition != AttemptDisposition::Retry ||
-                    !wait_backoff(State::Active, attempt))
+                    !wait_backoff(State::Active, attempt, epoch))
                     return;
             }
         }
     } catch (...) {
-        publish_failure({HttpRangeError::TransportError, 0, {}, 0, 0, 0}, client_index);
+        publish_failure({HttpRangeError::TransportError, 0, {}, 0, 0, 0},
+                        client_index, epoch, generation);
     }
 }
 
-void HttpChunkScheduler::drain_ready() noexcept {
+void HttpChunkScheduler::drain_ready(std::uint64_t epoch,
+                                     std::uint64_t generation) noexcept {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ != State::Active || commit_owner_)
+        if (state_ != State::Active || epoch_ != epoch || commit_owner_)
             return;
         commit_owner_ = true;
     }
@@ -501,7 +683,7 @@ void HttpChunkScheduler::drain_ready() noexcept {
         bool finish = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (state_ != State::Active) {
+            if (state_ != State::Active || epoch_ != epoch) {
                 commit_owner_ = false;
                 return;
             }
@@ -526,12 +708,18 @@ void HttpChunkScheduler::drain_ready() noexcept {
             }
         }
         if (finish) {
-            ring_.finish(generation_);
+            ring_.finish(generation);
             changed_.notify_all();
             return;
         }
-        const auto result = ring_.commit(generation_, range.first, body.data(), body.size());
+        const auto result = ring_.commit(generation, range.first, body.data(), body.size());
         std::vector<std::uint8_t>().swap(body);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (epoch_ != epoch || state_ == State::Seeking) {
+                return;
+            }
+        }
         if (result != ByteRingStatus::Ok) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -539,7 +727,7 @@ void HttpChunkScheduler::drain_ready() noexcept {
                 index_->transition(number, ChunkState::Committing, ChunkState::Failed);
             }
             publish_failure({HttpRangeError::TransportError, 0, {}, number,
-                             range.first, range.last}, no_client);
+                             range.first, range.last}, no_client, epoch, generation);
             std::lock_guard<std::mutex> lock(mutex_);
             commit_owner_ = false;
             return;
@@ -547,6 +735,8 @@ void HttpChunkScheduler::drain_ready() noexcept {
         bool at_end = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (epoch_ != epoch || state_ == State::Seeking)
+                return;
             stats_.committing_body_bytes = 0;
             index_->transition(number, ChunkState::Committing, ChunkState::Committed);
             auto* slot = slot_for(number);
@@ -567,20 +757,20 @@ void HttpChunkScheduler::drain_ready() noexcept {
         }
         changed_.notify_all();
         if (at_end) {
-            ring_.finish(generation_);
+            ring_.finish(generation);
             return;
         }
     }
 }
 
 void HttpChunkScheduler::cancel_clients(std::size_t exclude_client) noexcept {
-    std::array<HttpRangeClient*, 8> snapshot{};
+    std::array<std::shared_ptr<HttpRangeClient>, 8> snapshot{};
     std::size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         count = clients_.size();
         for (std::size_t i = 0; i < count; ++i)
-            snapshot[i] = clients_[i].get();
+            snapshot[i] = clients_[i];
     }
     for (std::size_t i = 0; i < count; ++i)
         if (i != exclude_client)
@@ -588,15 +778,20 @@ void HttpChunkScheduler::cancel_clients(std::size_t exclude_client) noexcept {
 }
 
 void HttpChunkScheduler::publish_failure(HttpChunkFailure failure,
-                                          std::size_t exclude_client) noexcept {
+                                           std::size_t exclude_client,
+                                           std::uint64_t epoch,
+                                           std::uint64_t generation) noexcept {
     bool first = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        first = record_failure_locked(failure);
+        if (epoch == 0 || epoch_ == epoch)
+            first = record_failure_locked(failure);
+        if (generation == 0)
+            generation = generation_;
     }
     if (!first)
         return;
-    signal_failure(failure, exclude_client);
+    signal_failure(failure, exclude_client, generation);
 }
 
 bool HttpChunkScheduler::record_failure_locked(HttpChunkFailure failure) noexcept {
@@ -614,13 +809,15 @@ bool HttpChunkScheduler::record_failure_locked(HttpChunkFailure failure) noexcep
 }
 
 void HttpChunkScheduler::signal_failure(HttpChunkFailure failure,
-                                        std::size_t exclude_client) noexcept {
+                                         std::size_t exclude_client,
+                                         std::uint64_t generation) noexcept {
     changed_.notify_all();
-    ring_.fail(generation_, failure_code(failure));
+    ring_.fail(generation, failure_code(failure));
     cancel_clients(exclude_client);
 }
 
 void HttpChunkScheduler::join_workers() noexcept {
+    std::unique_lock<std::mutex> lifecycle(lifecycle_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
     changed_.wait(lock, [this] { return !opening_; });
     if (cleanup_done_)
@@ -668,6 +865,30 @@ void HttpChunkScheduler::note_read() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (index_) {
             // 持有索引锁后取窗口，避免旧 end 删除刚提交的记录。
+            const auto snapshot = ring_.stats();
+            index_->prune(snapshot.base, snapshot.end);
+        }
+    }
+    changed_.notify_all();
+}
+
+void HttpChunkScheduler::note_consumed(std::uint64_t first, std::size_t size) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (index_ && size != 0) {
+            const auto last = first + static_cast<std::uint64_t>(size - 1);
+            const auto first_number = first / config_.chunk_bytes;
+            const auto last_number = last / config_.chunk_bytes;
+            if (cached_begin_ < cached_end_ && last_number >= next_cached_count_) {
+                const auto begin = std::max(first_number, next_cached_count_);
+                const auto end = std::min(last_number + 1, cached_end_);
+                for (auto number = begin; number < end; ++number) {
+                    ++stats_.reused_chunks;
+                    ++stats_.avoided_requests;
+                    stats_.avoided_download_bytes += index_->range(number).length;
+                }
+                next_cached_count_ = end;
+            }
             const auto snapshot = ring_.stats();
             index_->prune(snapshot.base, snapshot.end);
         }

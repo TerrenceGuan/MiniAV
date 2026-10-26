@@ -55,7 +55,7 @@ bool full_read_and_contract() {
         source.size().bytes != 43 ||
         source.read(nullptr, 0).status != DataSourceReadStatus::Data ||
         source.read(nullptr, 1).error != std::errc::invalid_argument ||
-        source.seek(0, SeekOrigin::Begin).error != std::errc::operation_not_supported)
+        source.seek(0, SeekOrigin::Begin).status != DataSourceOperationStatus::Success)
         return false;
     std::vector<std::uint8_t> received;
     if (!read_all(source, received) || received != fake->bytes ||

@@ -29,4 +29,8 @@ class HttpDataSource final : public IDataSource {
     ByteRingBuffer ring_;
     HttpChunkScheduler scheduler_;
     std::atomic<bool> open_attempted_{false};
+    std::uint64_t logical_position_ = 0;
+    std::uint64_t active_generation_ = 1;
+    std::uint64_t pending_skip_target_ = 0;
+    bool pending_skip_ = false;
 };

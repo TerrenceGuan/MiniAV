@@ -355,6 +355,12 @@ if(BUILD_TESTING)
     miniav_add_test(chunk_index chunk_index_test src/Tests/ChunkIndexTest.cpp unit 10)
     miniav_add_test(http_chunk_scheduler http_chunk_scheduler_test
                     src/Tests/HttpChunkSchedulerTest.cpp unit 30)
+    miniav_add_test(http_seek http_seek_test src/Tests/HttpSeekTest.cpp unit 30)
+    add_executable(http_seek_loopback_test src/Tests/HttpSeekLoopbackTest.cpp
+                   src/Tests/Support/LoopbackHttpServer.cpp)
+    target_link_libraries(http_seek_loopback_test PRIVATE miniav_core ws2_32)
+    miniav_enable_warnings(http_seek_loopback_test)
+    miniav_register_test(http_seek_loopback http_seek_loopback_test unit 30)
       miniav_add_test(http_retry http_retry_test src/Tests/HttpRetryTest.cpp unit 30)
       add_executable(http_retry_loopback_test src/Tests/HttpRetryLoopbackTest.cpp
                      src/Tests/Support/LoopbackHttpServer.cpp)

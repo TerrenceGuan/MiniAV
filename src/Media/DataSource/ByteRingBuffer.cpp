@@ -191,6 +191,79 @@ ByteRingResetResult ByteRingBuffer::reset(std::uint64_t new_offset) {
     return {ByteRingStatus::Ok, new_generation};
 }
 
+ByteRingResetResult ByteRingBuffer::reposition_if_resident(std::uint64_t first,
+                                                            std::uint64_t last,
+                                                            std::uint64_t target) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (state_ == State::Cancelled)
+        return {ByteRingStatus::Cancelled, generation_};
+    if (generation_ == std::numeric_limits<std::uint64_t>::max())
+        return {ByteRingStatus::OffsetOverflow, generation_};
+    if (state_ == State::Failed || first > last || target < first || target > last ||
+        first < base_ || last >= end_)
+        return {ByteRingStatus::InvalidOffset, generation_};
+    ++generation_;
+    read_ = target;
+    state_ = State::Open;
+    failure_.clear();
+    production_paused_ = static_cast<std::size_t>(end_ - read_) >= config_.high_watermark;
+    peak_unread_bytes_ = std::max(peak_unread_bytes_, static_cast<std::size_t>(end_ - read_));
+    const auto generation = generation_;
+    lock.unlock();
+    notify_all();
+    return {ByteRingStatus::Ok, generation};
+}
+
+ByteRingResetResult ByteRingBuffer::reposition_at_end(std::uint64_t offset) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (state_ == State::Cancelled)
+        return {ByteRingStatus::Cancelled, generation_};
+    if (generation_ == std::numeric_limits<std::uint64_t>::max())
+        return {ByteRingStatus::OffsetOverflow, generation_};
+    if (state_ == State::Failed || end_ != offset)
+        return {ByteRingStatus::InvalidOffset, generation_};
+    ++generation_;
+    read_ = end_;
+    state_ = State::Open;
+    failure_.clear();
+    production_paused_ = false;
+    const auto generation = generation_;
+    lock.unlock();
+    notify_all();
+    return {ByteRingStatus::Ok, generation};
+}
+
+ByteRingStatus ByteRingBuffer::skip_to(std::uint64_t generation, std::uint64_t target) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (state_ == State::Cancelled)
+        return ByteRingStatus::Cancelled;
+    if (generation != generation_)
+        return ByteRingStatus::Stale;
+    if (target < read_)
+        return ByteRingStatus::InvalidOffset;
+    if (target >= end_ && state_ == State::Open) {
+        ++read_waiters_;
+        readable_.wait(lock, [&] {
+            return state_ != State::Open || generation != generation_ || target < end_;
+        });
+        --read_waiters_;
+    }
+    if (state_ == State::Cancelled)
+        return ByteRingStatus::Cancelled;
+    if (generation != generation_)
+        return ByteRingStatus::Stale;
+    if (target >= end_)
+        return state_ == State::Failed ? ByteRingStatus::Error : ByteRingStatus::Finished;
+    if (target < base_)
+        return ByteRingStatus::InvalidOffset;
+    read_ = target;
+    update_backpressure_locked();
+    lock.unlock();
+    writable_.notify_all();
+    production_allowed_.notify_all();
+    return ByteRingStatus::Ok;
+}
+
 void ByteRingBuffer::cancel() noexcept {
     std::unique_lock<std::mutex> lock(mutex_);
     state_ = State::Cancelled;

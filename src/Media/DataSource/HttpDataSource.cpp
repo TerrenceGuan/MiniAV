@@ -1,11 +1,26 @@
 #include "Media/DataSource/HttpDataSource.h"
 
+#include <limits>
 #include <utility>
 
 namespace {
 ByteRingBufferConfig checked_ring_config(const HttpDataSourceConfig& config) {
     config.validate();
     return config.ring;
+}
+bool calculate_target(std::uint64_t base, std::int64_t offset, std::uint64_t& target) {
+    if (offset < 0) {
+        const auto magnitude = static_cast<std::uint64_t>(-(offset + 1)) + 1;
+        if (magnitude > base)
+            return false;
+        target = base - magnitude;
+        return true;
+    }
+    const auto positive = static_cast<std::uint64_t>(offset);
+    if (positive > std::numeric_limits<std::uint64_t>::max() - base)
+        return false;
+    target = base + positive;
+    return true;
 }
 } // 匿名命名空间
 
@@ -20,8 +35,12 @@ DataSourceOperationResult HttpDataSource::open(const std::string& locator) {
     if (open_attempted_.exchange(true))
         return {DataSourceOperationStatus::Error,
                 std::make_error_code(std::errc::operation_not_permitted)};
-    if (scheduler_.open(locator))
+    if (scheduler_.open(locator)) {
+        logical_position_ = 0;
+        active_generation_ = ring_.stats().generation;
+        pending_skip_ = false;
         return {DataSourceOperationStatus::Success, {}};
+    }
     if (scheduler_.cancelled())
         return {DataSourceOperationStatus::Cancelled, {}};
     return {DataSourceOperationStatus::Error, scheduler_.error_code()};
@@ -38,9 +57,21 @@ DataSourceReadResult HttpDataSource::read(std::uint8_t* destination, std::size_t
     if (!destination)
         return {DataSourceReadStatus::Error, 0,
                 std::make_error_code(std::errc::invalid_argument)};
-    const auto result = ring_.read(1, destination, capacity);
+    if (pending_skip_) {
+        const auto skipped = ring_.skip_to(active_generation_, pending_skip_target_);
+        if (skipped == ByteRingStatus::Cancelled || scheduler_.cancelled())
+            return {DataSourceReadStatus::Cancelled, 0, {}};
+        if (skipped != ByteRingStatus::Ok) {
+            scheduler_.join_after_failure();
+            return {DataSourceReadStatus::Error, 0, scheduler_.error_code() ?
+                scheduler_.error_code() : std::make_error_code(std::errc::io_error)};
+        }
+        pending_skip_ = false;
+    }
+    const auto result = ring_.read(active_generation_, destination, capacity);
     if (result.status == ByteRingStatus::Data) {
-        scheduler_.note_read();
+        scheduler_.note_consumed(logical_position_, result.bytes_read);
+        logical_position_ += result.bytes_read;
         return {DataSourceReadStatus::Data, result.bytes_read, {}};
     }
     if (result.status == ByteRingStatus::Eof)
@@ -55,14 +86,48 @@ DataSourceReadResult HttpDataSource::read(std::uint8_t* destination, std::size_t
             std::make_error_code(std::errc::state_not_recoverable)};
 }
 
-DataSourceOperationResult HttpDataSource::seek(std::int64_t, SeekOrigin) {
+DataSourceOperationResult HttpDataSource::seek(std::int64_t offset, SeekOrigin origin) {
     if (scheduler_.cancelled())
         return {DataSourceOperationStatus::Cancelled, {}};
     if (!scheduler_.opened())
         return {DataSourceOperationStatus::Error,
                 std::make_error_code(std::errc::bad_file_descriptor)};
-    return {DataSourceOperationStatus::Error,
-            std::make_error_code(std::errc::operation_not_supported)};
+    if (scheduler_.last_failure().terminal_reason != HttpTerminalReason::None)
+        return {DataSourceOperationStatus::Error, scheduler_.error_code()};
+    const auto total = scheduler_.total_size();
+    std::uint64_t base = 0;
+    switch (origin) {
+    case SeekOrigin::Begin:
+        break;
+    case SeekOrigin::Current:
+        base = logical_position_;
+        break;
+    case SeekOrigin::End:
+        base = total;
+        break;
+    default:
+        return {DataSourceOperationStatus::Error,
+                std::make_error_code(std::errc::invalid_argument)};
+    }
+    std::uint64_t target = 0;
+    if (!calculate_target(base, offset, target) || target > total)
+        return {DataSourceOperationStatus::Error,
+                std::make_error_code(std::errc::result_out_of_range)};
+    if (target == logical_position_)
+        return scheduler_.cancelled() ?
+            DataSourceOperationResult{DataSourceOperationStatus::Cancelled, {}} :
+            DataSourceOperationResult{DataSourceOperationStatus::Success, {}};
+    const auto result = scheduler_.seek_to(target);
+    if (result.status == HttpSeekStatus::Cancelled)
+        return {DataSourceOperationStatus::Cancelled, {}};
+    if (result.status == HttpSeekStatus::Error)
+        return {DataSourceOperationStatus::Error, result.error};
+    logical_position_ = target;
+    active_generation_ = result.generation;
+    const auto snapshot = ring_.stats();
+    pending_skip_ = snapshot.read < target;
+    pending_skip_target_ = target;
+    return {DataSourceOperationStatus::Success, {}};
 }
 
 DataSourceSizeResult HttpDataSource::size() {
