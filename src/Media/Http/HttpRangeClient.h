@@ -145,8 +145,8 @@ class HttpRangeClient {
     void cancel() noexcept;
 
   private:
-    HttpRangeResult get_impl(const HttpRangeRequest& request);
-    bool cancelled() const noexcept;
+    HttpRangeResult get_impl(const HttpRangeRequest& request);// 内部实现。
+    bool cancelled() const noexcept;        // 是否已被取消。
 
     HttpBackendFactory backend_factory_; // 执行器创建函数。
     mutable std::mutex state_mutex_; // 请求状态锁。

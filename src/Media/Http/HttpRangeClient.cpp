@@ -199,10 +199,11 @@ void HttpRangeClient::cancel() noexcept {
         cancelled_ = true;
         if (!cancel_dispatched_) {
             cancel_dispatched_ = true;
-            backend = active_backend_.lock();
+            backend = active_backend_.lock();//弱引用提升强引用
             cancel_running_ = static_cast<bool>(backend);
         }
     }
+    //释放锁之后再调用backend->cancel()
     if (backend) {
         backend->cancel();
         backend.reset();
