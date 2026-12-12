@@ -32,8 +32,8 @@ struct BoundedQueueLimits
     bool block_producer = true;
 };
 
-// Shared queue mechanics for PacketQueue, FrameQueue and AudioQueue. The
-// wrappers retain their media-specific item types and public contracts.
+// PacketQueue、FrameQueue、AudioQueue 的共享队列机制。
+// 封装层保留各自媒体专属的数据类型和对外接口约定。
 template<typename Item>
 class BoundedQueue
 {

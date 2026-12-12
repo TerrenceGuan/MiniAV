@@ -28,3 +28,6 @@ CMakeFiles/
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Local agent tooling
+/.workbuddy/
