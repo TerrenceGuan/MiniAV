@@ -3,7 +3,6 @@
 #include "Common/Logger.h"
 
 #include <algorithm>
-#include <libavcodec/avcodec.h>
 
 PacketDispatcher::PacketDispatcher(
     PacketQueue* video_queue,

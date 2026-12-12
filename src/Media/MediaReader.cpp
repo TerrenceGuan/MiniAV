@@ -5,7 +5,6 @@
 #include "Media/DataSource/HttpDataSource.h"
 #include "Common/Logger.h"
 
-#include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
 #include <cerrno>

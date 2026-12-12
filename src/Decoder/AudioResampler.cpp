@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <limits>
 
-#include <libavformat/avformat.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/samplefmt.h>
 #include <libavutil/version.h>

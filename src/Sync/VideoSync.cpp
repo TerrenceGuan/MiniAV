@@ -1,7 +1,5 @@
 #include "Sync/VideoSync.h"
 
-#include <cmath>
-
 VideoSyncDecision decide_video_sync(
     double video_time_seconds,
     double master_time_seconds,

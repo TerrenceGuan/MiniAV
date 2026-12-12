@@ -1,4 +1,3 @@
-#include "Common/Logger.h"
 #include "Pipeline/MediaPipeline.h"
 
 #include <filesystem>

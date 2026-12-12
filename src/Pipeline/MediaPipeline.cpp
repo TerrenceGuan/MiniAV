@@ -3,16 +3,6 @@
 #include "Video/SdlVideoOutput.h"
 #include "Common/Logger.h"
 #include "Pipeline/MediaPipeline.h"
-#include "Media/MediaUtils.h"
-#include "Queue/QueueStatus.h"
-
-#include <libavutil/frame.h>
-#include <libavutil/samplefmt.h>
-
-#include <chrono>
-#include <mutex>
-#include <cmath>
-#include <libavcodec/avcodec.h>
 
 namespace
 {
